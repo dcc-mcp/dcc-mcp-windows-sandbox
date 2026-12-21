@@ -16,7 +16,7 @@ Use this companion Skill when the user explicitly asks to run work in a Windows 
 
 1. Discover the local sandbox MCP tools. If unavailable, report that the local runner and its MCP registration are missing. Do not install software or elevate the machine from an MCP call.
 2. Call `sandbox_doctor` and check `sandbox_status`. Do not close or adopt pre-existing guests. If the selected Windows host cannot create a guest, stop; do not route work to the host DCC as a fallback.
-3. When the user asks for the built-in Blender fixture and the operator already armed it, call `sandbox_start` with `{"preset":"blender-smoke"}`. A session ID is not proof of guest startup.
+3. When the user asks for the built-in Blender fixture and the operator already armed it, call `sandbox_start` with `{"preset":"blender-smoke"}`. A start acknowledgement is not proof of guest startup. If the operator supplied the local --connect-guest flag, Windows can open its guest client; that can briefly change focus. Do not assume the flag is enabled or open another session to compensate for a missing login.
 4. Poll `sandbox_read_receipt` with a bounded deadline. Only report a created cube when the same-run receipt says that Blender saved and independently reopened the fixture. Missing results stay unverified.
 5. If asked to stop, call `sandbox_close` only for this run. Do not copy host keys, projects or settings into the guest.
 

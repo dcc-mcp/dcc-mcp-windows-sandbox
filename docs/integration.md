@@ -5,7 +5,7 @@ The ownership boundary is host launcher → owned Windows Sandbox generation →
 ## Acceptance ladder
 
 1. A fresh Windows host can inspect prerequisites. An administrator can opt in to the Sandbox feature and resume setup after a user-controlled reboot.
-2. An already-running guest is reported as busy rather than reused or closed. Launch returns a session ID; a separate exact-run receipt is required before claiming the guest is ready.
+2. An already-running guest is reported as busy rather than reused or closed. Launch returns a session ID; a separate exact-run receipt is required before claiming the guest is ready. The operator-only --connect-guest flag requests Windows' own interactive connection to that exact session, allowing LogonCommand to run after login. It may open a window or briefly take focus. No connection is requested by default.
 3. A locally configured, verified, offline Blender fixture creates and independently reopens its own artifact. A non-empty or stale result directory is not evidence of a new run.
 4. The standalone MCP process accepts only the documented preset and reports its own session. A missing receipt is not success. Closing another guest, elevating the host, accepting arbitrary commands, and accessing the host desktop are outside its interface.
 5. Once a signed installable release exists, add routing to the DCC MCP Skill package. The Skill should use capability discovery, explain missing Windows prerequisites, and route structured Blender work through a verified guest-local DCC MCP instance. Publish no catalog installer claim before artifacts and digest verification exist.

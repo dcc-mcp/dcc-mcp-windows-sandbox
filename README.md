@@ -31,12 +31,12 @@ See [the integration design](docs/integration.md).
 
 Build with `cargo build --release --locked`. For host setup, run `dcc-mcp-windows-sandbox init <new-run-directory> --enable --launch` from an administrator terminal. Use `resume <run-directory>` after a user-approved restart. The CLI never restarts Windows on its own.
 
-Launch `dcc-mcp-windows-sandbox mcp` as a local stdio MCP server for read-only discovery. To arm the single reviewed Blender fixture, launch it with `mcp --blender-preset-dir <locally-prepared-directory>`. Initialize that fresh local directory with `init <new-run-directory> --guest-script smoke.cmd` and stage the approved files from the fixture before serving MCP. The MCP request contains no host path or command. It cannot enable Windows features. Startup and shutdown may be blocked by an unrelated Sandbox instance; do not stop it.
+Launch `dcc-mcp-windows-sandbox mcp` as a local stdio MCP server for read-only discovery. To arm the single reviewed Blender fixture, launch it with `mcp --blender-preset-dir <locally-prepared-directory>`. Initialize that fresh local directory with `init <new-run-directory> --guest-script smoke.cmd` and stage the approved files from the fixture before serving MCP. The MCP request contains no host path or command. It cannot enable Windows features. On hosts where an allocated guest does not log in automatically, opt in with the additional host argument **--connect-guest**. It asks Windows to open the RDP client for the exact owned guest and may open a window or briefly change focus. Without the flag, MCP does not open a client. A connect receipt is not readiness; wait for a recognized guest receipt state. Startup and shutdown may be blocked by an unrelated Sandbox instance; do not stop it.
 
 | Tool | Arguments | Meaning |
 | --- | --- | --- |
 | `sandbox_doctor` | `{}` | Read host prerequisites |
-| `sandbox_status` | `{}` | Read this process's owned run status |
+| `sandbox_status` | `{}` | Read the owned run and guest receipt state |
 | `sandbox_start` | `{"preset":"blender-smoke"}` | Allocate the opted-in test guest |
 | `sandbox_read_receipt` | `{}` | Read the current guest's projected evidence |
 | `sandbox_close` | `{}` | Close only a guest this process owns |
