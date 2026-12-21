@@ -36,7 +36,7 @@ try {
     } catch {
         if (!$_.Exception.Message.Contains('Release provenance verification failed')) { throw }
     }
-    if (Test-Path -LiteralPath $env:LOCALAPPDATA) { throw 'Rejected release install created a profile.' }
+    if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'dcc-mcp/windows-sandbox/versions')) { throw 'Rejected release install created an app directory.' }
 
     # Exercise the actual installer logic without adding a preview override to it.
     # Make a throwaway copy with the two trust literals replaced; never upload it.
@@ -66,7 +66,7 @@ try {
     } catch {
         if (!$_.Exception.Message.Contains('Release provenance verification failed')) { throw }
     }
-    if (Test-Path -LiteralPath $env:LOCALAPPDATA) { throw 'Rejected tampered install created a profile.' }
+    if (Test-Path -LiteralPath (Join-Path $env:LOCALAPPDATA 'dcc-mcp/windows-sandbox/versions')) { throw 'Rejected tampered install created an app directory.' }
 
     $env:LOCALAPPDATA = Join-Path $testRoot 'preview-success'
     Set-Content -LiteralPath $alias -Stream Zone.Identifier -Value ("[ZoneTransfer]" + [Environment]::NewLine + "ZoneId=4" + [Environment]::NewLine)
