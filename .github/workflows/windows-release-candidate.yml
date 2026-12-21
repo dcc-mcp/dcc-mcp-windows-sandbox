@@ -15,7 +15,7 @@ jobs:
     if: github.repository == 'dcc-mcp/dcc-mcp-windows-sandbox' && !startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - name: Reject branch dispatch without signing credentials
+      - name: Reject branch dispatch
         run: |
           echo "::error::Dispatch the candidate workflow against a protected stable version tag."
           exit 1
@@ -24,32 +24,21 @@ jobs:
     if: github.repository == 'dcc-mcp/dcc-mcp-windows-sandbox' && startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     timeout-minutes: 35
-    environment: windows-release-signing
     permissions:
       contents: read
       id-token: write
       attestations: write
     env:
       CARGO_TARGET_DIR: target
-      SIGNING_ENABLED: ${{ vars.WINDOWS_SANDBOX_SIGNING_ENABLED }}
-      SIGNING_ENDPOINT: ${{ vars.WINDOWS_SIGNING_ENDPOINT }}
-      SIGNING_ACCOUNT: ${{ vars.WINDOWS_SIGNING_ACCOUNT }}
-      SIGNING_PROFILE: ${{ vars.WINDOWS_SIGNING_PROFILE }}
-      SIGNING_PUBLISHER: ${{ vars.WINDOWS_SIGNING_PUBLISHER }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Require protected signing configuration and exact stable tag
+      - name: Require exact stable tag and reviewed source
         shell: pwsh
         run: |
-          if ($env:SIGNING_ENABLED -cne 'true' -or
-              $env:SIGNING_ENDPOINT -notmatch '^https://[a-z0-9-]+\.codesigning\.azure\.net/?$' -or
-              !$env:SIGNING_ACCOUNT -or !$env:SIGNING_PROFILE -or !$env:SIGNING_PUBLISHER) {
-            throw 'Approved Windows signing is not configured; no candidate will be uploaded.'
-          }
           if ($env:GITHUB_REF_NAME -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Use a stable tag.' }
           $tagCommit = git rev-parse --verify ($env:GITHUB_REF + '^{commit}')
           if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:GITHUB_SHA) { throw 'Tag commit mismatch.' }
@@ -75,32 +64,19 @@ jobs:
           vx just windows-release-binary
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Authenticate to approved signing provider
-        uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
-        with:
-          client-id: ${{ secrets.AZURE_SIGNING_CLIENT_ID }}
-          tenant-id: ${{ secrets.AZURE_SIGNING_TENANT_ID }}
-          subscription-id: ${{ secrets.AZURE_SIGNING_SUBSCRIPTION_ID }}
-
-      - name: Timestamp and sign exact Windows binary
-        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
-        with:
-          endpoint: ${{ env.SIGNING_ENDPOINT }}
-          signing-account-name: ${{ env.SIGNING_ACCOUNT }}
-          certificate-profile-name: ${{ env.SIGNING_PROFILE }}
-          files: ${{ github.workspace }}/target/x86_64-pc-windows-msvc/release/dcc-mcp-windows-sandbox.exe
-          file-digest: SHA256
-          timestamp-rfc3161: http://timestamp.acs.microsoft.com
-          timestamp-digest: SHA256
-
-      - name: Package only after signature and version verification
+      - name: Package the reviewed source build
         id: package
         shell: pwsh
         run: |
-          $item = ./scripts/release/windows-package.ps1 -Mode Pack -Executable target/x86_64-pc-windows-msvc/release/dcc-mcp-windows-sandbox.exe -OutputDirectory "$env:RUNNER_TEMP/candidate" -Tag $env:GITHUB_REF_NAME -SourceCommit $env:GITHUB_SHA -ExpectedPublisher $env:SIGNING_PUBLISHER
+          $exe = './target/x86_64-pc-windows-msvc/release/dcc-mcp-windows-sandbox.exe'
+          $expected = 'dcc-mcp-windows-sandbox ' + $env:GITHUB_REF_NAME.Substring(1)
+          if ((& $exe --version | Out-String).Trim() -cne $expected -or $LASTEXITCODE -ne 0) {
+            throw 'Compiled Windows executable version differs from the release tag.'
+          }
+          $item = ./scripts/release/windows-package.ps1 -Mode Pack -Executable $exe -OutputDirectory "$env:RUNNER_TEMP/candidate" -Tag $env:GITHUB_REF_NAME -SourceCommit $env:GITHUB_SHA
           "asset=$($item.asset)" >> $env:GITHUB_OUTPUT
 
-      - name: Attest exact signed-candidate ZIP
+      - name: Attest exact unsigned Windows candidate ZIP
         id: provenance
         uses: actions/attest@c32b4b8b198b65d0bd9d63490e847ff7b53989d4 # v4.0.0
         with:
@@ -118,10 +94,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item -LiteralPath $env:BUNDLE -Destination "$env:ASSET.sigstore.json"
 
-      - name: Retain signed candidate for clean Windows acceptance
+      - name: Retain attested, unsigned candidate for clean Windows acceptance
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: verified-windows-candidate-${{ github.ref_name }}
+          name: attested-unsigned-windows-candidate-${{ github.ref_name }}
           path: ${{ runner.temp }}/candidate/*
           if-no-files-found: error
           retention-days: 14

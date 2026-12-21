@@ -3,7 +3,6 @@ param(
     [Parameter(Mandatory)][ValidateSet('Pack','Install')][string]$Mode,
     [Parameter(Mandatory)][ValidatePattern('^v[0-9]+\.[0-9]+\.[0-9]+$')][string]$Tag,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$SourceCommit,
-    [Parameter(Mandatory)][ValidateNotNullOrEmpty()][string]$ExpectedPublisher,
     [string]$Executable,
     [string]$OutputDirectory,
     [string]$Package,
@@ -32,24 +31,9 @@ $files = @(
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-function Assert-Publisher([string]$Path) {
-    $s = Get-AuthenticodeSignature -LiteralPath $Path
-    if ($s.Status -ne 'Valid' -or !$s.SignerCertificate -or !$s.TimeStamperCertificate) {
-        throw "A valid timestamped Authenticode signature is required (status: $($s.Status))."
-    }
-    if (![string]::Equals($s.SignerCertificate.Subject, $ExpectedPublisher, [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'The Authenticode signer does not match the approved publisher.'
-    }
-}
-
 if ($Mode -eq 'Pack') {
     if (!$Executable -or !$OutputDirectory) { throw 'Pack needs -Executable and -OutputDirectory.' }
     $binary = (Get-Item -LiteralPath $Executable).FullName
-    Assert-Publisher $binary
-    $reported = (& $binary --version | Out-String).Trim()
-    if ($LASTEXITCODE -ne 0 -or $reported -ne "dcc-mcp-windows-sandbox $version") {
-        throw 'Signed executable version does not match the requested tag.'
-    }
     $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../..')).Path
     $out = (New-Item -Path $OutputDirectory -ItemType Directory -Force).FullName
     $dest = Join-Path $out $zipName
@@ -65,7 +49,7 @@ if ($Mode -eq 'Pack') {
                 $data = $zip.CreateEntry($name)
                 $writer = [IO.StreamWriter]::new($data.Open(), [Text.UTF8Encoding]::new($false))
                 try {
-                    $writer.WriteLine((@{schema = 1; tag = $Tag; source_commit = $SourceCommit; target = 'x86_64-pc-windows-msvc'} | ConvertTo-Json -Compress))
+                    $writer.WriteLine((@{schema = 1; tag = $Tag; source_commit = $SourceCommit; target = 'x86_64-pc-windows-msvc'; windows_authenticode = 'unsigned'} | ConvertTo-Json -Compress))
                 } finally { $writer.Dispose() }
                 continue
             }
@@ -92,10 +76,20 @@ try {
     if ((Get-FileHash -LiteralPath $asset -Algorithm SHA256).Hash -ine $Sha256) {
         throw 'Package digest mismatch; nothing was installed.'
     }
+    if (!(Test-Path -LiteralPath $Bundle -PathType Leaf)) {
+        throw 'Release provenance bundle is missing; nothing was installed.'
+    }
     $bundleFile = (Get-Item -LiteralPath $Bundle).FullName
     $gh = (Get-Command gh.exe -CommandType Application -ErrorAction Stop).Source
     & $gh attestation verify $asset --bundle $bundleFile --repo $repository --signer-workflow $workflow --source-ref "refs/tags/$Tag" --source-digest $SourceCommit --deny-self-hosted-runners
     if ($LASTEXITCODE -ne 0) { throw 'Release provenance verification failed; nothing was installed.' }
+
+    # Preserve a Windows Internet/Restricted Zone mark on extracted files.
+    # Treat packages without an existing mark as Internet-origin too.
+    $zone = Get-Content -LiteralPath $asset -Stream Zone.Identifier -Raw -ErrorAction SilentlyContinue
+    if ($zone -notmatch '(?m)^ZoneId=[34]\s*$') {
+        $zone = "[ZoneTransfer]" + [Environment]::NewLine + "ZoneId=3" + [Environment]::NewLine
+    }
 
     # Only create folders after the archive's digest and provenance have been verified.
     $prefix = Join-Path $env:LOCALAPPDATA 'dcc-mcp/windows-sandbox/versions'
@@ -115,17 +109,12 @@ try {
                 $target = Join-Path $stage $name
                 New-Item -Path (Split-Path -Parent $target) -ItemType Directory -Force | Out-Null
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target)
+                Set-Content -LiteralPath $target -Stream Zone.Identifier -Value $zone -NoNewline
             }
         } finally { $zip.Dispose() }
         $manifest = Get-Content -LiteralPath (Join-Path $stage 'release.json') -Raw | ConvertFrom-Json
-        if ($manifest.schema -ne 1 -or $manifest.tag -cne $Tag -or $manifest.source_commit -ine $SourceCommit -or $manifest.target -cne 'x86_64-pc-windows-msvc') {
+        if ($manifest.schema -ne 1 -or $manifest.tag -cne $Tag -or $manifest.source_commit -ine $SourceCommit -or $manifest.target -cne 'x86_64-pc-windows-msvc' -or $manifest.windows_authenticode -cne 'unsigned') {
             throw 'The verified package manifest does not match this release.'
-        }
-        $binary = Join-Path $stage $exeName
-        Assert-Publisher $binary
-        $reported = (& $binary --version | Out-String).Trim()
-        if ($LASTEXITCODE -ne 0 -or $reported -ne "dcc-mcp-windows-sandbox $version") {
-            throw 'The signed executable version does not match this release.'
         }
         $scope = $prefix.TrimEnd('\') + '\'
         $resolved = (Resolve-Path -LiteralPath $stage).Path
@@ -133,7 +122,7 @@ try {
             throw 'Install paths escaped the dedicated versions directory.'
         }
         [IO.Directory]::Move($resolved, $dest)
-        [pscustomobject]@{ tag = $Tag; executable = (Join-Path $dest $exeName); mcp_args = @('mcp'); sandbox_feature_changed = $false }
+        [pscustomobject]@{ tag = $Tag; executable = (Join-Path $dest $exeName); mcp_args = @('mcp'); windows_authenticode = 'unsigned'; sandbox_feature_changed = $false }
     } finally {
         if (Test-Path -LiteralPath $stage) {
             $resolved = (Resolve-Path -LiteralPath $stage).Path

@@ -43,4 +43,4 @@ Launch `dcc-mcp-windows-sandbox mcp` as a local stdio MCP server for read-only d
 
 The companion [Skill](skills/dcc-mcp-windows-sandbox/SKILL.md) documents discovery and precise result wording. Install or register it explicitly; the central DCC MCP Skill does not automatically distribute this preview.
 
-See [the Windows candidate and verified install procedure](docs/windows-release.md). This repository does not yet advertise a signed stable binary.
+See [the Windows candidate and verified install procedure](docs/windows-release.md). This repository does not yet advertise a stable binary. Windows candidates are unsigned; GitHub provenance is verified separately.
