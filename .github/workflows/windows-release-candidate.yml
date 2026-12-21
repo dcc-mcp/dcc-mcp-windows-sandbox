@@ -1,0 +1,103 @@
+name: Windows verified release candidate
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-release-candidate
+  cancel-in-progress: false
+
+jobs:
+  reject-non-tag:
+    if: github.repository == 'dcc-mcp/dcc-mcp-windows-sandbox' && !startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reject branch dispatch
+        run: |
+          echo "::error::Dispatch the candidate workflow against a protected stable version tag."
+          exit 1
+
+  windows-package:
+    if: github.repository == 'dcc-mcp/dcc-mcp-windows-sandbox' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Require exact stable tag and reviewed source
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_NAME -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Use a stable tag.' }
+          $tagCommit = git rev-parse --verify ($env:GITHUB_REF + '^{commit}')
+          if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:GITHUB_SHA) { throw 'Tag commit mismatch.' }
+          git merge-base --is-ancestor $tagCommit origin/main
+          if ($LASTEXITCODE -ne 0) { throw 'Tag source is not on the reviewed main branch.' }
+          $expected = $env:GITHUB_REF_NAME.Substring(1)
+          $actual = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'dcc-mcp-windows-sandbox').version
+          if ($LASTEXITCODE -ne 0 -or $expected -cne $actual) { throw 'Cargo version does not match tag.' }
+
+      - uses: vx-org/vx@b642d13c7df30fba2f90bb4b3a71b880553e9dab # v0.9.40
+        with:
+          version: '0.9.40'
+          cache-key-prefix: vx-tools-v0.9.40
+      - name: Verify and build exact Windows binary
+        shell: pwsh
+        env:
+          RUSTUP_TOOLCHAIN: '1.98.0'
+        run: |
+          rustup toolchain install 1.98.0 --profile minimal --component rustfmt --component clippy --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          vx just check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          vx just windows-release-binary
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package the reviewed source build
+        id: package
+        shell: pwsh
+        run: |
+          $exe = './target/x86_64-pc-windows-msvc/release/dcc-mcp-windows-sandbox.exe'
+          $expected = 'dcc-mcp-windows-sandbox ' + $env:GITHUB_REF_NAME.Substring(1)
+          if ((& $exe --version | Out-String).Trim() -cne $expected -or $LASTEXITCODE -ne 0) {
+            throw 'Compiled Windows executable version differs from the release tag.'
+          }
+          $item = ./scripts/release/windows-package.ps1 -Mode Pack -Executable $exe -OutputDirectory "$env:RUNNER_TEMP/candidate" -Tag $env:GITHUB_REF_NAME -SourceCommit $env:GITHUB_SHA
+          "asset=$($item.asset)" >> $env:GITHUB_OUTPUT
+
+      - name: Attest exact unsigned Windows candidate ZIP
+        id: provenance
+        uses: actions/attest@c32b4b8b198b65d0bd9d63490e847ff7b53989d4 # v4.0.0
+        with:
+          subject-path: ${{ steps.package.outputs.asset }}
+
+      - name: Verify the candidate's exact provenance
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ steps.package.outputs.asset }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: |
+          if (!(Test-Path -LiteralPath $env:BUNDLE -PathType Leaf)) { throw 'Provenance bundle is missing.' }
+          gh attestation verify $env:ASSET --bundle $env:BUNDLE --repo $env:GITHUB_REPOSITORY --signer-workflow "$env:GITHUB_REPOSITORY/.github/workflows/windows-release-candidate.yml" --source-ref $env:GITHUB_REF --source-digest $env:GITHUB_SHA --deny-self-hosted-runners
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath $env:BUNDLE -Destination "$env:ASSET.sigstore.json"
+
+      - name: Retain attested, unsigned candidate for clean Windows acceptance
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: attested-unsigned-windows-candidate-${{ github.ref_name }}
+          path: ${{ runner.temp }}/candidate/*
+          if-no-files-found: error
+          retention-days: 14
