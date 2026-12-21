@@ -7,7 +7,7 @@ An experimental, local Windows Sandbox runner for the DCC MCP ecosystem. It uses
 - A Windows Rust CLI checks Sandbox compatibility, prepares a disposable profile and allows explicit administrator setup. It does not restart Windows automatically.
 - A local MCP process uses fixed presets, not arbitrary shell commands. Offline runs have no network or clipboard, take only approved read-only inputs and write to a dedicated results directory.
 - Windows Sandbox can have one guest at a time. A returned session ID is not evidence of a guest login, an installed app or completed work.
-- The first Blender preset uses a new scene, saves a cube and verifies the file in a second process. It tests guest execution and artifact verification, not CUA input, host focus, or Blender MCP integration.
+- The first Blender preset uses a new scene, saves a cube and verifies the file in a second process. It tests guest execution and artifact verification, not CUA input, background operation, or Blender MCP integration.
 
 ## Windows setup
 
@@ -31,7 +31,7 @@ See [the integration design](docs/integration.md).
 
 Build with `cargo build --release --locked`. For host setup, run `dcc-mcp-windows-sandbox init <new-run-directory> --enable --launch` from an administrator terminal. Use `resume <run-directory>` after a user-approved restart. The CLI never restarts Windows on its own.
 
-Launch `dcc-mcp-windows-sandbox mcp` as a local stdio MCP server for read-only discovery. To arm the single reviewed Blender fixture, launch it with `mcp --blender-preset-dir <locally-prepared-directory>`. Initialize that fresh local directory with `init <new-run-directory> --guest-script smoke.cmd` and stage the approved files from the fixture before serving MCP. The MCP request contains no host path or command. It cannot enable Windows features. On hosts where an allocated guest does not log in automatically, opt in with the additional host argument **--connect-guest**. It asks Windows to open the RDP client for the exact owned guest and may open a window or briefly change focus. Without the flag, MCP does not open a client. A connect receipt is not readiness; wait for a recognized guest receipt state. Startup and shutdown may be blocked by an unrelated Sandbox instance; do not stop it.
+Launch `dcc-mcp-windows-sandbox mcp` as a local stdio MCP server for read-only discovery. To arm the single reviewed Blender fixture, launch it with `mcp --blender-preset-dir <locally-prepared-directory>`. Initialize that fresh local directory with `init <new-run-directory> --guest-script smoke.cmd` and stage the approved files from the fixture before serving MCP. The MCP request contains no host path or command. It cannot enable Windows features. On hosts where an allocated guest does not log in automatically, opt in with the additional host argument **--connect-guest**. This is an interactive launch: it asks Windows to open the RDP client for the exact owned guest. The window may take foreground focus and remain in front while the fixture runs. This mode is not background or noninterrupting execution. Without the flag, MCP does not open a client. A connect receipt is not readiness; wait for a recognized guest receipt state. Startup and shutdown may be blocked by an unrelated Sandbox instance; do not stop it.
 
 | Tool | Arguments | Meaning |
 | --- | --- | --- |

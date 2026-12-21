@@ -32,6 +32,14 @@ override those protections or change your execution policy to continue.
 References: [GitHub artifact attestation verification](https://cli.github.com/manual/gh_attestation_verify)
 and [Windows Sandbox requirements](https://learn.microsoft.com/windows/security/application-security/application-isolation/windows-sandbox/windows-sandbox-install).
 
+## Interactive preview evidence
+
+The [separately attested preview](https://github.com/dcc-mcp/dcc-mcp-windows-sandbox/actions/runs/50859613026) passed a disposable install and the fixed offline Blender 5.1.1 smoke on Windows. The installed preview binary saved a cube, independently reopened the scene, verified the mesh, returned a guest receipt, and closed only its own Sandbox. In this run the opt-in cold connection moved foreground focus to the guest window, which stayed in front during the fixture. This is not a background or noninterrupting mode.
+
+Ordinary MCP registration remains read-only. Connecting an armed guest is
+opt-in through the operator's `--connect-guest` flag; the caller cannot turn it
+on. Preview evidence does not qualify as stable tag-bound candidate evidence.
+
 ## Install a reviewed package after publication
 
 Use PowerShell 7 and GitHub CLI with attestation verification support. Use the
