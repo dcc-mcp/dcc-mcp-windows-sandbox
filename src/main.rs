@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 const CONFIG: &str = "offline-test.wsb";
-const USAGE: &str = "dcc-mcp-windows-sandbox mcp [--blender-preset-dir <prepared-test-dir>]
+const USAGE: &str =
+    "dcc-mcp-windows-sandbox mcp [--blender-preset-dir <prepared-test-dir> [--connect-guest]]
 dcc-mcp-windows-sandbox doctor
 dcc-mcp-windows-sandbox init <new-test-dir> [--enable] [--launch] [--guest-script name.cmd]
 dcc-mcp-windows-sandbox start <test-dir> [--guest-script name.cmd]
@@ -43,9 +44,12 @@ fn run(args: Vec<OsString>) -> Result<()> {
         return Ok(());
     }
     match args[0].to_str() {
-        Some("mcp") if args.len() == 1 => mcp::run(None),
-        Some("mcp") if args.len() == 3 && args[1] == "--blender-preset-dir" => {
-            mcp::run(Some(Path::new(&args[2])))
+        Some("mcp") if args.len() == 1 => mcp::run(None, false),
+        Some("mcp")
+            if args[1] == "--blender-preset-dir"
+                && (args.len() == 3 || (args.len() == 4 && args[3] == "--connect-guest")) =>
+        {
+            mcp::run(Some(Path::new(&args[2])), args.len() == 4)
         }
         Some("doctor") if args.len() == 1 => doctor(),
         Some("enable") if args.len() == 1 => {

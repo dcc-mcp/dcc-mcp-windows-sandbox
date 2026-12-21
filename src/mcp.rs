@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{self, BufRead, Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 const SERVER: &str = "dcc-mcp-windows-sandbox";
@@ -22,6 +22,7 @@ const RECEIPT_LIMIT: u64 = 16 * 1024;
 struct Service {
     preset: Option<PathBuf>,
     owned: Option<String>,
+    connect_guest: bool,
     initialized: bool,
     ready: bool,
 }
@@ -55,13 +56,14 @@ struct Call {
     arguments: Option<Value>,
 }
 
-pub fn run(preset: Option<&Path>) -> super::Result<()> {
+pub fn run(preset: Option<&Path>, connect_guest: bool) -> super::Result<()> {
     let preset = preset.map(validate_preset).transpose()?;
     serve(
         io::stdin().lock(),
         io::stdout().lock(),
         Service {
             preset,
+            connect_guest,
             ..Service::default()
         },
     )
@@ -165,7 +167,7 @@ fn tools() -> Value {
          "inputSchema":empty, "annotations":{"readOnlyHint":true}},
         {"name":"sandbox_status", "description":"Report the status of the sandbox owned by this MCP process, without revealing host paths.",
          "inputSchema":empty, "annotations":{"readOnlyHint":true}},
-        {"name":"sandbox_start", "description":"Start a single offline Blender smoke preset only if explicitly configured by the local operator at process startup. No arbitrary paths or commands accepted.",
+        {"name":"sandbox_start", "description":"Start a single offline Blender smoke preset only if explicitly configured by the local operator at process startup. No arbitrary paths or commands accepted. An operator may opt in at process startup to opening the exact guest window for Windows login.",
          "inputSchema":{"type":"object","properties":{"preset":{"type":"string","enum":["blender-smoke"]}},"required":["preset"],"additionalProperties":false},
          "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}},
         {"name":"sandbox_read_receipt", "description":"Read the redacted Blender test receipt from the current process-owned sandbox.",
@@ -217,7 +219,16 @@ impl Service {
             Some(id) if active_id(id)? => "owned_session_running",
             Some(_) => "owned_session_not_running",
         };
-        Ok(json!({"state":state,"preset_enabled":self.preset.is_some()}))
+        let guest_state = if state == "owned_session_running" {
+            self.read_receipt()?
+                .get("guest_state")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        Ok(json!({"state":state,"preset_enabled":self.preset.is_some(),
+            "guest_ready":guest_state.is_some(), "guest_state":guest_state}))
     }
 
     fn start(&mut self) -> ToolResult {
@@ -252,7 +263,18 @@ impl Service {
             .filter(|v| valid_id(v))
             .ok_or("start_receipt_invalid")?;
         self.owned = Some(id.to_owned());
-        Ok(json!({"state":"start_accepted","guest_ready":false}))
+        // Start allocates a guest but does not establish the interactive login
+        // required by LogonCommand. The operator must opt in to its visible RDP client.
+        let interactive_connect = if !self.connect_guest {
+            "not_requested"
+        } else if connect_guest(id) {
+            "requested"
+        } else {
+            "failed"
+        };
+        // Preserve the exact owned ID on connect failure so the owner can close it.
+        Ok(json!({"state":"start_accepted","guest_ready":false,
+            "interactive_connect":interactive_connect}))
     }
 
     fn close(&mut self) -> ToolResult {
@@ -364,6 +386,20 @@ fn validate_preset(dir: &Path) -> super::Result<PathBuf> {
     Ok(canonical)
 }
 
+fn connect_guest(id: &str) -> bool {
+    // The RDP client can outlive wsb.exe and retain inherited output pipes.
+    // Wait for the launcher status only; don't collect its descendants' output.
+    wsb_alias().is_some_and(|cli| {
+        Command::new(cli)
+            .args(["--raw", "connect", "--id", id])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    })
+}
+
 fn invoke_wsb(args: &[&str]) -> std::result::Result<Value, &'static str> {
     let cli = wsb_alias().ok_or("wsb_cli_missing")?;
     let r = Command::new(cli)
@@ -461,6 +497,11 @@ mod tests {
             (
                 "sandbox_start",
                 json!({"preset":"shell"}),
+                "invalid_arguments",
+            ),
+            (
+                "sandbox_start",
+                json!({"preset":"blender-smoke","connect_guest":true}),
                 "invalid_arguments",
             ),
             (
