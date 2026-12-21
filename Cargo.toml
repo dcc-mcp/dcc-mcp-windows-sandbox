@@ -1,0 +1,12 @@
+[package]
+name = "dcc-mcp-windows-sandbox"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "Offline Windows Sandbox initializer and stdio MCP service for DCC smoke tests"
+repository = "https://github.com/dcc-mcp/dcc-mcp-windows-sandbox"
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
