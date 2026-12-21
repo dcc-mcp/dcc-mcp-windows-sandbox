@@ -18,3 +18,9 @@ jobs:
         run: cargo +stable test --locked
       - name: Clippy
         run: cargo +stable clippy --locked --all-targets -- -D warnings
+      - name: Reject unsigned packages and mismatched digests
+        shell: pwsh
+        run: |
+          cargo +stable build --locked --target-dir target
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/release/test-windows-package.ps1 -UnsignedExecutable target/debug/dcc-mcp-windows-sandbox.exe
