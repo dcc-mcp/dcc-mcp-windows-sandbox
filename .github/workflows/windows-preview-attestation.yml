@@ -1,0 +1,77 @@
+name: Windows package provenance preview
+
+on:
+  push:
+    branches:
+      - test/windows-package-provenance
+
+permissions:
+  contents: read
+
+jobs:
+  confirm-preview-trust:
+    if: github.repository == 'dcc-mcp/dcc-mcp-windows-sandbox' && github.ref == 'refs/heads/test/windows-package-provenance'
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    env:
+      CARGO_TARGET_DIR: target
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: vx-org/vx@b642d13c7df30fba2f90bb4b3a71b880553e9dab # v0.9.40
+        with:
+          version: '0.9.40'
+
+      - name: Build unsigned preview ZIP from exact source
+        id: preview
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Preview checkout mismatch.' }
+          rustup toolchain install 1.98.0 --profile minimal --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:RUSTUP_TOOLCHAIN = '1.98.0'
+          vx just windows-release-binary
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = ((cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'dcc-mcp-windows-sandbox').version
+          $tag = "v$version"
+          $edition = './target/x86_64-pc-windows-msvc/release/dcc-mcp-windows-sandbox.exe'
+          $candidate = ./scripts/release/windows-package.ps1 -Mode Pack -Tag $tag -SourceCommit $env:GITHUB_SHA -Executable $edition -OutputDirectory "$env:RUNNER_TEMP/preview-build"
+          $output = (New-Item -Path "$env:RUNNER_TEMP/provenance-preview-only" -ItemType Directory).FullName
+          $file = Join-Path $output 'windows-sandbox-x64-UNSIGNED-PREVIEW-NOT-A-RELEASE.zip'
+          Copy-Item -LiteralPath $candidate.asset -Destination $file
+          ($candidate.sha256 + '  ' + (Split-Path -Leaf $file)) | Set-Content -LiteralPath (Join-Path $output 'SHA256SUMS.txt')
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "asset=$file" >> $env:GITHUB_OUTPUT
+          "sha256=$($candidate.sha256)" >> $env:GITHUB_OUTPUT
+
+      - name: Attest preview-only GitHub Actions bytes
+        id: provenance
+        uses: actions/attest@c32b4b8b198b65d0bd9d63490e847ff7b53989d4 # v4.0.0
+        with:
+          subject-path: ${{ steps.preview.outputs.asset }}
+
+      - name: Verify authentic preview, reject release substitution, and exercise install
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ASSET: ${{ steps.preview.outputs.asset }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          SHA256: ${{ steps.preview.outputs.sha256 }}
+          TAG: ${{ steps.preview.outputs.tag }}
+        run: |
+          ./scripts/release/test-real-preview-attestation.ps1 -Package $env:ASSET -Bundle $env:BUNDLE -Sha256 $env:SHA256 -Tag $env:TAG
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Retain preview proof, never a release
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-attestation-proof-preview-only
+          path: ${{ runner.temp }}/provenance-preview-only/*
+          if-no-files-found: error
+          retention-days: 3
