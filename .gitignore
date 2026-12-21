@@ -1,0 +1,9 @@
+/target/
+/dist/
+*.exe
+*.zip
+*.blend
+*.blend1
+receipt.json
+receipt.next
+blender-proof.json
