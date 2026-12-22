@@ -24,4 +24,3 @@
     {"id":"opendive","repository":"https://github.com/BOT-HARI-01/opendive","revision":"83a6d0b8f60ea847ab7febfd25c73bd1b34aee1d","platform_route":"linux-wayland-portal","input_route":"remote-desktop-portal","status":"not-run-in-x11-fixture","reason":"The isolated X11 image has no desktop portal service"}
   ]
 }
-
