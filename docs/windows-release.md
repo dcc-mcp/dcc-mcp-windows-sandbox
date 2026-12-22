@@ -69,27 +69,35 @@ Windows features without administrator action.
    `sandbox_doctor`, `sandbox_status` (`no_owned_session`), and rejection of
    unknown tools and unexpected arguments. Leave the Blender preset off for
    this read-only discovery step.
-3. **Owned offline Blender save and reopen receipt.** With explicit user
-   authorization, prepare a fresh preset directory via
+3. **Focus setup, then owned offline Blender save and reopen receipt.** With
+   explicit user authorization, prepare a fresh preset directory via
    `init <new-run-directory> --guest-script smoke.cmd`, stage only the approved
    preset files and the digest-matched Blender 5.1.1 ZIP, and ensure the output
    directory is empty and no other Sandbox guest is running. Start the stdio
    server with `mcp --blender-preset-dir <prepared-test-dir>` (and only add
-   `--connect-guest` if interactive guest login is explicitly accepted). Call
+   `--connect-guest` if interactive guest login is explicitly accepted). Before
+   calling `sandbox_start`, record the host foreground window and pointer focus
+   as the pre-launch observation for this run. Call
    `sandbox_start {"preset":"blender-smoke"}`, then poll
    `sandbox_read_receipt` until a recognized same-run receipt reports
-   `passed=true`, `scene_saved=true`, `scene_reopened=true`,
-   `geometry_verified=true`, `blender_version=5.1.1`,
-   `artifact=sandbox-cube.blend`, and `guest_state` is ready. Confirm
-   `sandbox_status` reports the owned session and `sandbox_close` closes only
-   that session. Treat a session ID, a connect receipt, or stale output as
-   insufficient evidence.
-4. **Separate focus measurement.** Measure host foreground window and pointer
-   focus independently, before and during any `--connect-guest` launch, and
-   record whether foreground focus moved to the guest window and whether it
-   stayed in front. Never infer background or noninterrupting behavior from the
-   Blender fixture receipt. If the host desktop is occupied, defer this
-   measurement rather than experimenting on it.
+   `state=receipt_available`, `guest_state=completed`, `passed=true`,
+   `scene_saved=true`, `scene_reopened=true`, `geometry_verified=true`, and
+   `blender_version=5.1.1`. Check `artifact=sandbox-cube.blend` separately in
+   the same-run output receipt (`receipt.json`), because
+   `sandbox_read_receipt` projects only bounded scalar proof fields and never
+   exposes `artifact`. For any `--connect-guest` launch, also capture the
+   during-launch host foreground window and pointer focus and record whether
+   foreground focus moved to the guest window and whether it stayed in front;
+   never infer background or noninterrupting behavior from the Blender fixture
+   receipt. If the host desktop is occupied, defer the launch and focus
+   measurement rather than experimenting on it. Confirm `sandbox_status`
+   reports the owned session and `sandbox_close` closes only that session.
+   Treat a session ID, a connect receipt, or stale output as insufficient
+   evidence.
+4. **Evidence boundary for focus.** Focus observations in step 3 are recorded
+   alongside the same-run receipt, not inferred from the projected receipt
+   fields. A separate fresh run is required if the pre-launch focus observation
+   was not captured before `sandbox_start`.
 5. **Evidence boundary.** A passing candidate and clean install are distinct
    from a published release. Create no public Release or catalog entry until
    all of the above pass and a separate publication review approves it.
