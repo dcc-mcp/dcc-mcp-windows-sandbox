@@ -8,7 +8,12 @@ function Write-Receipt {
     Move-Item -LiteralPath $tmp -Destination (Join-Path $outputRoot 'receipt.json') -Force
 }
 try {
-    if ($env:USERNAME -ine 'WDAGUtilityAccount' -or -not (Test-Path -LiteralPath $inputRoot -PathType Container) -or -not (Test-Path -LiteralPath $outputRoot -PathType Container)) {
+    $runFile = Join-Path $inputRoot 'run.id'
+    if (Test-Path -LiteralPath $runFile -PathType Leaf) {
+        $result['run_id'] = [IO.File]::ReadAllText($runFile)
+    }
+    $batch = [Security.Principal.WindowsIdentity]::GetCurrent().IsSystem -and $result['run_id'] -cmatch '^[a-f0-9]{32}$'
+    if (($env:USERNAME -ine 'WDAGUtilityAccount' -and !$batch) -or -not (Test-Path -LiteralPath $inputRoot -PathType Container) -or -not (Test-Path -LiteralPath $outputRoot -PathType Container)) {
         throw 'Guest identity or mapped test folders are unavailable.'
     }
     Write-Receipt

@@ -1,0 +1,15 @@
+FROM docker.io/library/node:22.22.3-bookworm AS js
+FROM localhost/dcc-buddy-private-blender:5.1.1-ed30d927c6
+USER root
+COPY --from=js /usr/local/bin/node /usr/local/bin/node
+ADD data.tar.gz /
+ADD deskdive-x86_64-unknown-linux-gnu.tar.gz /opt/deskdive/
+ADD valen.tar /opt/valen/
+ADD koffi-3.5.0.tgz /opt/koffi/
+ADD koromix-koffi-linux-x64-3.5.0.tgz /opt/koffi-platform/
+RUN mkdir -p /opt/valen/node_modules/@koromix && mv /opt/koffi/package /opt/valen/node_modules/koffi && mv /opt/koffi-platform/package /opt/valen/node_modules/@koromix/koffi-linux-x64
+ADD dwm-6.8.tar.gz /opt/
+RUN cd /opt/dwm-6.8 && sed 's/borderpx  = 1/borderpx  = 0/' config.def.h >config.h && gcc -std=c99 -O2 -D_DEFAULT_SOURCE -D_BSD_SOURCE -D_POSIX_C_SOURCE=200809L '-DVERSION="6.8"' -I/usr/include/freetype2 dwm.c drw.c util.c -lXft -lX11 -lfontconfig -o dwm && cp dwm /usr/local/bin/dwm
+USER ubuntu
+ENV DCC_CUA_NO_UPDATE_CHECK=1 DCC_MCP_DISABLE_UPDATE_CHECK=1 DCC_BUDDY_DISABLE=1 LIBGL_ALWAYS_SOFTWARE=1
+RUN cd /opt/valen && node -e 'require("koffi")' && /opt/deskdive/deskdive --version && cd /usr/lib/openSkydive/bridge && ./runtime/bin/python3 -c 'from openskydive_bridge.real_desktop import ComputerUseDesktop; import computer_use; print(computer_use.__file__)'

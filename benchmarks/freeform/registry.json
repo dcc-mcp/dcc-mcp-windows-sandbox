@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "benchmark": "kestrel-pure-cua-v1",
+  "reference_sha256": "a9465c62bea57471aed26d56be1cb44fb0a6ffab20b77525a42729dc0e4659d0",
+  "policy": {
+    "network": "none",
+    "window_scope": "one exact Blender window per isolated guest",
+    "input": "native keyboard and pointer only",
+    "forbidden": ["Blender MCP", "Python console", "shell commands", "add-ons", "prebuilt meshes", "modeling scripts"],
+    "secrets": "never copy credentials, tokens, home paths or local user identifiers into evidence"
+  },
+  "products": [
+    {"id":"anil-open-skydive","repository":"https://github.com/Anil-matcha/open-skydive","revision":"ccca46659947037fbd21566807e83c683329b83c","platform_route":"linux-x11","input_route":"native-x11-keyboard","status":"pure-cua-ran"},
+    {"id":"valen-open-skydive","repository":"https://github.com/Valen-Team/open-skydive","revision":"c026bbb09c38da9d01f240e2e7a848dfa2f9f27c","platform_route":"linux-x11","input_route":"native-x11","status":"pure-cua-ran"},
+    {"id":"thinkflow-open-skydive","repository":"https://github.com/ThinkFlowLab/openSkydive","revision":"98539708f9bcc538c2fb41ce56a10cc2f9a267e7","platform_route":"linux-x11","input_route":"packaged-computer-use-x11","status":"pure-cua-ran"},
+    {"id":"deskdive","repository":"https://github.com/lymvista/DeskDive","revision":"50f0b03a6792bba593bbe6c72013dd4a2f12b6db","platform_route":"linux-x11","input_route":"native-rust-x11-mcp","status":"parameterized-ran"},
+    {"id":"opensky","repository":"https://github.com/saadkamal/opensky","revision":"5c2ade734129fccf3c625f95fe31f2262b5455cc","platform_route":"linux-x11","input_route":"xdotool-x11","status":"pure-cua-ran"},
+    {"id":"divemakeup","repository":"https://github.com/web-casa/divemakeup","revision":"56f29b57d9ab7266b5fa34ed3cce9af9509fbb7d","platform_route":"linux-x11","input_route":"go-xtest-x11","status":"pure-cua-ran"},
+    {"id":"icode-dive","repository":"https://github.com/icodehq/icode-dive","revision":"863e63f98e53462cb5e126db66bda1ebf959693a","platform_route":"linux-x11","input_route":"go-xtest-x11","status":"pure-cua-ran"},
+    {"id":"freefall","repository":"https://github.com/colonelpanic8/freefall","revision":"dd52886d4fc7290bb656aebaf342dcdae73efb2e","platform_route":"linux-x11","input_route":"rust-xtest-x11","status":"pure-cua-ran"},
+    {"id":"freefall-windows-linux-branch","repository":"https://github.com/lingdujieshuo/freefall-windows","revision":"c82914b05135a308e14cb09ea63f05deb3792c80","platform_route":"linux-x11","input_route":"rust-xtest-x11","status":"compatible-run-failed"},
+    {"id":"miniskydive","repository":"https://github.com/MiG-NJU/MiniSkydive","revision":"9cd2a19eb423d320017a5c50df64576580139c64","platform_route":"linux-x11","input_route":"native-xtest-x11","status":"pure-cua-ran"},
+    {"id":"localdive","repository":"https://github.com/EschatiaLabs/localdive","revision":"84cdff24b5ab4c87e99ede3d2ef62cfb4610117c","platform_route":"linux-x11","input_route":"python-xtest-x11","status":"pure-cua-ran"},
+    {"id":"opendive","repository":"https://github.com/BOT-HARI-01/opendive","revision":"83a6d0b8f60ea847ab7febfd25c73bd1b34aee1d","platform_route":"linux-wayland-portal","input_route":"remote-desktop-portal","status":"not-run-in-x11-fixture","reason":"The isolated X11 image has no desktop portal service"}
+  ]
+}
+

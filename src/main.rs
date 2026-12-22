@@ -1,4 +1,6 @@
 mod mcp;
+mod preset;
+use preset::{Prepared, Preset};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -8,7 +10,9 @@ use std::process::{Command, ExitCode};
 
 const CONFIG: &str = "offline-test.wsb";
 const USAGE: &str =
-    "dcc-mcp-windows-sandbox mcp [--blender-preset-dir <prepared-test-dir> [--connect-guest]]
+    "dcc-mcp-windows-sandbox smoke <blender-smoke|7zip-smoke> <software-dir> <new-run-dir>
+dcc-mcp-windows-sandbox prepare <blender-smoke|7zip-smoke> <software-dir> <new-run-dir>
+dcc-mcp-windows-sandbox mcp [--blender-preset-dir|--7zip-preset-dir <prepared-test-dir> [--connect-guest]]
 dcc-mcp-windows-sandbox doctor
 dcc-mcp-windows-sandbox init <new-test-dir> [--enable] [--launch] [--guest-script name.cmd]
 dcc-mcp-windows-sandbox start <test-dir> [--guest-script name.cmd]
@@ -44,12 +48,34 @@ fn run(args: Vec<OsString>) -> Result<()> {
         return Ok(());
     }
     match args[0].to_str() {
+        Some("prepare" | "smoke") if args.len() == 4 => {
+            let preset = Preset::parse(args[1].to_str().unwrap_or_default())?;
+            let batch = args[0] == "smoke";
+            let run = Prepared::stage(Path::new(&args[3]), preset, Path::new(&args[2]), batch)?;
+            if batch {
+                mcp::smoke(run)
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({"state":"prepared", "preset":preset})
+                );
+                Ok(())
+            }
+        }
         Some("mcp") if args.len() == 1 => mcp::run(None, false),
         Some("mcp")
-            if args[1] == "--blender-preset-dir"
+            if (args[1] == "--blender-preset-dir" || args[1] == "--7zip-preset-dir")
                 && (args.len() == 3 || (args.len() == 4 && args[3] == "--connect-guest")) =>
         {
-            mcp::run(Some(Path::new(&args[2])), args.len() == 4)
+            let preset = if args[1] == "--7zip-preset-dir" {
+                Preset::SevenZip
+            } else {
+                Preset::Blender
+            };
+            mcp::run(
+                Some(Prepared::load(Path::new(&args[2]), preset, false)?),
+                args.len() == 4,
+            )
         }
         Some("doctor") if args.len() == 1 => doctor(),
         Some("enable") if args.len() == 1 => {

@@ -21,6 +21,10 @@ $version = $Tag.Substring(1)
 $zipName = "dcc-mcp-windows-sandbox-$Tag-x86_64-pc-windows-msvc.zip"
 $files = @(
     $exeName, 'LICENSE', 'README.md', 'release.json',
+    'presets/7zip-smoke/smoke.ps1',
+    'scripts/start-podman-blender.ps1',
+    'scripts/test-local.ps1',
+    'docs/local-tests.md',
     'presets/blender-smoke/blender.sha256',
     'presets/blender-smoke/create_fixture.py',
     'presets/blender-smoke/smoke.cmd',

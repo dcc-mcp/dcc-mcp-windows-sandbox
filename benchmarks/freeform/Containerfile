@@ -1,0 +1,8 @@
+FROM localhost/dcc-buddy-bench:assembly-1222
+USER root
+COPY dcc-cua /usr/local/bin/dcc-cua
+COPY desk makeup native.cjs think.py /opt/keys/
+RUN chmod 755 /usr/local/bin/dcc-cua /opt/keys/desk /opt/keys/makeup && dcc-cua version && \
+    cp /opt/valen/desktop/x11.mjs /opt/valen/desktop/bench-x11.mjs && \
+    printf '\nexport {x11Api};\n' >>/opt/valen/desktop/bench-x11.mjs
+USER ubuntu
