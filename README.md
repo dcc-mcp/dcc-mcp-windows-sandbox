@@ -1,13 +1,37 @@
-# DCC MCP Windows Sandbox
+# DCC Buddy Windows Sandbox
 
-An experimental, local Windows Sandbox runner for the DCC MCP ecosystem. It uses the Windows Sandbox feature rather than shipping a guest operating system. It keeps host setup, local MCP control and guest execution separate.
+A local Windows Sandbox runner for DCC Buddy. It uses the Windows Sandbox feature and keeps host setup, local MCP control and guest execution separate. A companion Podman launcher opens the test scene on a disposable Linux desktop with a preinstalled Blender, DCC-CUA and StageCut.
+
+## Local acceptance
+
+From PowerShell 7 on a Windows machine with the Sandbox feature and `wsb.exe` enabled, build the runner and exercise both fixtures. Supply a directory containing the pinned Blender ZIP. The second fixture uses the x64 7-Zip 26.06 installation under Program Files. Both jobs run offline in separate Windows guests.
+
+```powershell
+vx cargo build --release --locked --target-dir target
+$exe = ".\target\release\dcc-mcp-windows-sandbox.exe"
+& $exe doctor
+./scripts/test-local.ps1 -Executable $exe -BlenderDirectory C:\Fixtures
+```
+
+To run just one job, choose a new output directory each time.
+
+```powershell
+& $exe smoke blender-smoke C:\Fixtures target\cube-run
+& $exe smoke 7zip-smoke "$env:ProgramFiles\7-Zip" target\archive-run
+```
+
+`smoke` copies only the fixed inputs, checks the pinned hashes, creates an offline guest without a login command and runs a fixed batch entry as SYSTEM **inside that guest**. It never requests a desktop connection. The guest command has a 300 second deadline. Check the exit code and the returned JSON for both a passing receipt and confirmed cleanup. A failed start without an ID can leave ownership unknown. Inspect `wsb --raw list` before retrying and never stop an unidentified guest. Keep the generated input and output directories private to the run. They retain the copied binaries and test artifacts.
+
+For the optional virtual desktop, preinstalled image requirements, the DCC-CUA handoff and SkyDive comparisons, see [local test instructions](docs/local-tests.md).
+
+See [Blender benchmarks](benchmarks/README.md) for the offline desktop control trace, the Kestrel single-image modeling task and the separate OSWorld 2.1 prerequisite check.
 
 ## Scope
 
 - A Windows Rust CLI checks Sandbox compatibility, prepares a disposable profile and allows explicit administrator setup. It does not restart Windows automatically.
 - A local MCP process uses fixed presets, not arbitrary shell commands. Offline runs have no network or clipboard, take only approved read-only inputs and write to a dedicated results directory.
 - Windows Sandbox can have one guest at a time. A returned session ID is not evidence of a guest login, an installed app or completed work.
-- The first Blender preset uses a new scene, saves a cube and verifies the file in a second process. It tests guest execution and artifact verification, not CUA input, background operation, or Blender MCP integration.
+- The Blender preset creates a scene, saves a cube and verifies the file in a second process. The 7-Zip preset archives and extracts a unique payload and compares its contents. Neither Windows batch job sends GUI input.
 
 ## Windows setup
 
@@ -31,13 +55,23 @@ See [the integration design](docs/integration.md).
 
 Build with `cargo build --release --locked`. For host setup, run `dcc-mcp-windows-sandbox init <new-run-directory> --enable --launch` from an administrator terminal. Use `resume <run-directory>` after a user-approved restart. The CLI never restarts Windows on its own.
 
-Launch `dcc-mcp-windows-sandbox mcp` as a local stdio MCP server for read-only discovery. To arm the single reviewed Blender fixture, launch it with `mcp --blender-preset-dir <locally-prepared-directory>`. Initialize that fresh local directory with `init <new-run-directory> --guest-script smoke.cmd` and stage the approved files from the fixture before serving MCP. The MCP request contains no host path or command. It cannot enable Windows features. On hosts where an allocated guest does not log in automatically, opt in with the additional host argument **--connect-guest**. This is an interactive launch: it asks Windows to open the RDP client for the exact owned guest. The window may take foreground focus and remain in front while the fixture runs. This mode is not background or noninterrupting execution. Without the flag, MCP does not open a client. A connect receipt is not readiness; wait for a recognized guest receipt state. Startup and shutdown may be blocked by an unrelated Sandbox instance; do not stop it.
+Launch `dcc-mcp-windows-sandbox mcp` for read-only discovery. To arm one interactive fixture, use one matching pair of commands.
+
+```powershell
+& $exe prepare blender-smoke C:\Fixtures target\interactive-cube
+& $exe mcp --blender-preset-dir target\interactive-cube
+
+& $exe prepare 7zip-smoke "$env:ProgramFiles\7-Zip" target\interactive-archive
+& $exe mcp --7zip-preset-dir target\interactive-archive
+```
+
+The MCP request contains no host path, command or SYSTEM option. Only the operator can append **--connect-guest** to the server command to open the exact guest's RDP client for login. This window may take focus and stay in front. Without the flag, MCP never opens a client and the login command may remain pending. Wait for a matching receipt. Never adopt or close an unrelated Sandbox instance.
 
 | Tool | Arguments | Meaning |
 | --- | --- | --- |
 | `sandbox_doctor` | `{}` | Read host prerequisites |
 | `sandbox_status` | `{}` | Read the owned run and guest receipt state |
-| `sandbox_start` | `{"preset":"blender-smoke"}` | Allocate the opted-in test guest |
+| `sandbox_start` | `{"preset":"blender-smoke"}` or `{"preset":"7zip-smoke"}` | Allocate only the opted-in test guest |
 | `sandbox_read_receipt` | `{}` | Read the current guest's projected evidence |
 | `sandbox_close` | `{}` | Close only a guest this process owns |
 

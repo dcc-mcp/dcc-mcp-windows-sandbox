@@ -4,6 +4,10 @@
 *.zip
 *.blend
 *.blend1
+*.7z
+run.id
 receipt.json
 receipt.next
 blender-proof.json
+__pycache__/
+.ruff_cache/

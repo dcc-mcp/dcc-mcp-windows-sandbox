@@ -1,4 +1,6 @@
 mod mcp;
+mod preset;
+use preset::{Prepared, Preset};
 use std::env;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
@@ -8,7 +10,9 @@ use std::process::{Command, ExitCode};
 
 const CONFIG: &str = "offline-test.wsb";
 const USAGE: &str =
-    "dcc-mcp-windows-sandbox mcp [--blender-preset-dir <prepared-test-dir> [--connect-guest]]
+    "dcc-mcp-windows-sandbox smoke <blender-smoke|7zip-smoke> <software-dir> <new-run-dir>
+dcc-mcp-windows-sandbox prepare <blender-smoke|7zip-smoke> <software-dir> <new-run-dir>
+dcc-mcp-windows-sandbox mcp [--blender-preset-dir|--7zip-preset-dir <prepared-test-dir> [--connect-guest]]
 dcc-mcp-windows-sandbox doctor
 dcc-mcp-windows-sandbox init <new-test-dir> [--enable] [--launch] [--guest-script name.cmd]
 dcc-mcp-windows-sandbox start <test-dir> [--guest-script name.cmd]
@@ -44,12 +48,34 @@ fn run(args: Vec<OsString>) -> Result<()> {
         return Ok(());
     }
     match args[0].to_str() {
+        Some("prepare" | "smoke") if args.len() == 4 => {
+            let preset = Preset::parse(args[1].to_str().unwrap_or_default())?;
+            let batch = args[0] == "smoke";
+            let run = Prepared::stage(Path::new(&args[3]), preset, Path::new(&args[2]), batch)?;
+            if batch {
+                mcp::smoke(run)
+            } else {
+                println!(
+                    "{}",
+                    serde_json::json!({"state":"prepared", "preset":preset})
+                );
+                Ok(())
+            }
+        }
         Some("mcp") if args.len() == 1 => mcp::run(None, false),
         Some("mcp")
-            if args[1] == "--blender-preset-dir"
+            if (args[1] == "--blender-preset-dir" || args[1] == "--7zip-preset-dir")
                 && (args.len() == 3 || (args.len() == 4 && args[3] == "--connect-guest")) =>
         {
-            mcp::run(Some(Path::new(&args[2])), args.len() == 4)
+            let preset = if args[1] == "--7zip-preset-dir" {
+                Preset::SevenZip
+            } else {
+                Preset::Blender
+            };
+            mcp::run(
+                Some(Prepared::load(Path::new(&args[2]), preset, false)?),
+                args.len() == 4,
+            )
         }
         Some("doctor") if args.len() == 1 => doctor(),
         Some("enable") if args.len() == 1 => {
@@ -367,6 +393,21 @@ fn wsb_alias() -> Option<PathBuf> {
         .filter(|p| fs::symlink_metadata(p).is_ok())
 }
 
+// The packaged CLI launches WindowsSandboxServer.exe by name. Agent hosts
+// may omit WindowsApps from PATH. Resolve helpers beside the CLI, never in
+// the caller's project directory. Leave the parent environment untouched.
+fn wsb_command(cli: &Path) -> Command {
+    let mut command = Command::new(cli);
+    let aliases = cli.parent().expect("wsb alias has an absolute parent");
+    let mut path = aliases.as_os_str().to_owned();
+    if let Some(inherited) = env::var_os("PATH") {
+        path.push(";");
+        path.push(inherited);
+    }
+    command.current_dir(aliases).env("PATH", path);
+    command
+}
+
 fn open_sandbox(dir: &Path, guest: Option<&str>) -> Result<()> {
     let (config, expected) = config_and_contents(dir, guest)?;
     verify_config(&config, &expected)?;
@@ -382,7 +423,7 @@ fn open_sandbox(dir: &Path, guest: Option<&str>) -> Result<()> {
         return Err("Windows Sandbox is not enabled. Run 'dcc-mcp-windows-sandbox enable' from an elevated terminal, then reboot if requested.".into());
     }
     if let Some(wsb) = wsb_alias() {
-        let outcome = Command::new(wsb)
+        let outcome = wsb_command(&wsb)
             .args(["--raw", "start", "--config", &expected])
             .output()
             .map_err(|e| format!("Could not start Windows Sandbox CLI: {e}"))?;
@@ -419,6 +460,21 @@ fn open_sandbox(dir: &Path, guest: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn packaged_cli_uses_sibling_helpers_even_with_a_restricted_host_path() {
+        let aliases = Path::new(r"C:\fixture\Microsoft\WindowsApps");
+        let command = wsb_command(&aliases.join("wsb.exe"));
+        assert_eq!(command.get_current_dir(), Some(aliases));
+        let path = command
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .unwrap()
+            .1
+            .unwrap();
+        assert_eq!(env::split_paths(path).next().as_deref(), Some(aliases));
+    }
 
     #[test]
     fn offline_defaults_and_paths() {

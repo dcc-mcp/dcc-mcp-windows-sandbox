@@ -1,26 +1,27 @@
 use super::{
-    QUERY_FEATURE, config_and_contents, edition_supported, is_indirect, powershell, system32,
-    verify_config, wsb_alias,
+    Prepared, Preset, QUERY_FEATURE, edition_supported, is_indirect, powershell, system32,
+    wsb_alias, wsb_command,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, BufRead, Read, Write},
-    path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 const SERVER: &str = "dcc-mcp-windows-sandbox";
 const PROTOCOL: &str = "2024-11-05";
-const GUEST: &str = "smoke.cmd";
 const RECEIPT: &str = "receipt.json";
 const FRAME_LIMIT: usize = 64 * 1024;
 const RECEIPT_LIMIT: u64 = 16 * 1024;
 
 #[derive(Default)]
 struct Service {
-    preset: Option<PathBuf>,
+    preset: Option<Prepared>,
+    run_id: Option<String>,
     owned: Option<String>,
     connect_guest: bool,
     initialized: bool,
@@ -37,12 +38,6 @@ struct Initialize {
 #[serde(deny_unknown_fields)]
 struct Empty {}
 
-#[derive(Deserialize, Clone, Copy)]
-#[serde(rename_all = "kebab-case")]
-enum Preset {
-    BlenderSmoke,
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StartArgs {
@@ -56,8 +51,7 @@ struct Call {
     arguments: Option<Value>,
 }
 
-pub fn run(preset: Option<&Path>, connect_guest: bool) -> super::Result<()> {
-    let preset = preset.map(validate_preset).transpose()?;
+pub fn run(preset: Option<Prepared>, connect_guest: bool) -> super::Result<()> {
     serve(
         io::stdin().lock(),
         io::stdout().lock(),
@@ -167,10 +161,10 @@ fn tools() -> Value {
          "inputSchema":empty, "annotations":{"readOnlyHint":true}},
         {"name":"sandbox_status", "description":"Report the status of the sandbox owned by this MCP process, without revealing host paths.",
          "inputSchema":empty, "annotations":{"readOnlyHint":true}},
-        {"name":"sandbox_start", "description":"Start a single offline Blender smoke preset only if explicitly configured by the local operator at process startup. No arbitrary paths or commands accepted. An operator may opt in at process startup to opening the exact guest window for Windows login.",
-         "inputSchema":{"type":"object","properties":{"preset":{"type":"string","enum":["blender-smoke"]}},"required":["preset"],"additionalProperties":false},
+        {"name":"sandbox_start", "description":"Start only the offline preset armed by the operator at server startup. The operator may opt in to opening the guest window for login.",
+         "inputSchema":{"type":"object","properties":{"preset":{"type":"string","enum":[Preset::Blender,Preset::SevenZip]}},"required":["preset"],"additionalProperties":false},
          "annotations":{"readOnlyHint":false,"destructiveHint":false,"openWorldHint":false}},
-        {"name":"sandbox_read_receipt", "description":"Read the redacted Blender test receipt from the current process-owned sandbox.",
+        {"name":"sandbox_read_receipt", "description":"Read the redacted, run-bound test receipt from the current process-owned sandbox.",
          "inputSchema":empty, "annotations":{"readOnlyHint":true}},
         {"name":"sandbox_close", "description":"Close only the exact Windows Sandbox started by this MCP process. The guest's ephemeral state is discarded.",
          "inputSchema":empty, "annotations":{"readOnlyHint":false,"destructiveHint":true,"openWorldHint":false}}
@@ -179,14 +173,85 @@ fn tools() -> Value {
 
 type ToolResult = std::result::Result<Value, &'static str>;
 
+// Batch mode is local CLI only. There is no System command or program
+// parameter on the MCP surface and no LogonCommand in this profile.
+pub fn smoke(run: Prepared) -> super::Result<()> {
+    let mut service = Service {
+        preset: Some(run),
+        ..Service::default()
+    };
+    if let Err(error) = service.start(true) {
+        if let Some(id) = service.owned.as_deref() {
+            return Err(format!("{error}. Check the owned sandbox ID {id}."));
+        }
+        return Err(error.into());
+    }
+    // Keep recovery information local to the operator, outside JSON evidence.
+    eprintln!("Owned sandbox ID {}", service.owned.as_deref().unwrap());
+    let result = service.batch();
+    let cleanup = service.close();
+    println!(
+        "{}",
+        json!({
+            "receipt":result.as_ref().ok(),
+            "error":result.as_ref().err(),
+            "cleanup":cleanup.as_ref().ok(),
+            "cleanup_error":cleanup.as_ref().err(),
+        })
+    );
+    if let Err(error) = cleanup {
+        return Err(format!(
+            "{error}. Check the owned sandbox ID {}.",
+            service.owned.unwrap()
+        ));
+    }
+    if result?["passed"] != true {
+        return Err("Guest fixture failed. See the local receipt.".into());
+    }
+    Ok(())
+}
+
 impl Service {
+    fn batch(&self) -> ToolResult {
+        let id = self.owned.as_deref().ok_or("no_owned_session")?;
+        let response = wsb_with_timeout(
+            &[
+                "--raw",
+                "exec",
+                "--id",
+                id,
+                "--run-as",
+                "System",
+                "--command",
+                r"cmd.exe /d /c C:\ProbeInput\smoke.cmd",
+            ],
+            Duration::from_secs(300),
+        )?;
+        if response["ExitCode"] != 0 {
+            return Err("guest_command_failed");
+        }
+        let receipt = self.read_receipt()?;
+        if !matches!(
+            receipt["guest_state"].as_str(),
+            Some("completed" | "failed")
+        ) {
+            return Err("guest_did_not_finish");
+        }
+        Ok(receipt)
+    }
+
     fn call(&mut self, call: Call) -> ToolResult {
         let args = call.arguments.unwrap_or_else(|| json!({}));
         if call.name == "sandbox_start" {
             let start: StartArgs = serde_json::from_value(args).map_err(|_| "invalid_arguments")?;
-            return match start.preset {
-                Preset::BlenderSmoke => self.start(),
-            };
+            if self
+                .preset
+                .as_ref()
+                .is_some_and(|p| p.preset != start.preset)
+            {
+                return Err("preset_not_configured");
+            }
+            return self.start(false);
         }
         serde_json::from_value::<Empty>(args).map_err(|_| "invalid_arguments")?;
         match call.name.as_str() {
@@ -215,6 +280,7 @@ impl Service {
 
     fn status(&self) -> ToolResult {
         let state = match self.owned.as_deref() {
+            None if self.run_id.is_some() => "start_outcome_unknown",
             None => "no_owned_session",
             Some(id) if active_id(id)? => "owned_session_running",
             Some(_) => "owned_session_not_running",
@@ -228,14 +294,16 @@ impl Service {
             None
         };
         Ok(json!({"state":state,"preset_enabled":self.preset.is_some(),
-            "guest_ready":guest_state.is_some(), "guest_state":guest_state}))
+            "preset":self.preset.as_ref().map(|p| p.preset),
+            "guest_ready":matches!(guest_state.as_deref(),Some("running"|"completed")), "guest_state":guest_state}))
     }
 
-    fn start(&mut self) -> ToolResult {
-        let dir = self.preset.as_ref().ok_or("preset_not_configured")?;
+    fn start(&mut self, batch: bool) -> ToolResult {
+        let run = self.preset.as_ref().ok_or("preset_not_configured")?;
         if self.owned.is_some() {
             return Err("owned_run_already_created");
         }
+        let xml = run.validate(batch).map_err(|_| "preset_invalid")?;
         if !list()?.is_empty() {
             return Err("another_sandbox_is_running");
         }
@@ -247,25 +315,26 @@ impl Service {
         if window != "closed" {
             return Err("another_sandbox_is_running");
         }
-        if fs::read_dir(dir.join("output"))
+        if fs::read_dir(run.root.join("output"))
             .map_err(|_| "output_unavailable")?
             .next()
             .is_some()
         {
             return Err("output_must_be_empty");
         }
-        let (profile, xml) = config_and_contents(dir, Some(GUEST)).map_err(|_| "preset_invalid")?;
-        verify_config(&profile, &xml).map_err(|_| "preset_invalid")?;
-        let output = invoke_wsb(&["--raw", "start", "--config", &xml])?;
-        let id = output
-            .get("Id")
-            .and_then(Value::as_str)
-            .filter(|v| valid_id(v))
-            .ok_or("start_receipt_invalid")?;
-        self.owned = Some(id.to_owned());
+        self.run_id = Some(run.bind().map_err(|_| "run_binding_failed")?);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // Let the creating CLI finish a late handoff. Only its own complete
+        // receipt can identify a guest, even when a single guest is listed.
+        let receipt = wsb_with_timeout(
+            &["--raw", "start", "--config", &xml],
+            Duration::from_secs(75),
+        );
+        let interactive = self.connect_guest;
+        let id = self.accept_start(receipt, Instant::now() >= deadline, invoke_wsb)?;
         // Start allocates a guest but does not establish the interactive login
         // required by LogonCommand. The operator must opt in to its visible RDP client.
-        let interactive_connect = if !self.connect_guest {
+        let interactive_connect = if !interactive {
             "not_requested"
         } else if connect_guest(id) {
             "requested"
@@ -277,21 +346,41 @@ impl Service {
             "interactive_connect":interactive_connect}))
     }
 
+    fn accept_start(
+        &mut self,
+        receipt: ToolResult,
+        late: bool,
+        invoke: impl FnMut(&[&str]) -> ToolResult,
+    ) -> std::result::Result<&str, &'static str> {
+        let output = match receipt {
+            Ok(value) => value,
+            Err("wsb_cli_missing") => return Err("wsb_cli_missing"),
+            Err(_) => return Err("start_outcome_unknown"),
+        };
+        let id = output
+            .get("Id")
+            .and_then(Value::as_str)
+            .filter(|v| valid_id(v))
+            .ok_or("start_outcome_unknown")?;
+        self.owned = Some(id.to_owned());
+        if late {
+            close_owned(id, invoke).map_err(|_| "late_start_cleanup_unconfirmed")?;
+            self.owned = None;
+            self.run_id = None;
+            return Err("late_start_cleaned_up");
+        }
+        Ok(self.owned.as_deref().unwrap())
+    }
+
     fn close(&mut self) -> ToolResult {
         let id = self.owned.as_deref().ok_or("no_owned_session")?;
-        if !active_id(id)? {
-            return Ok(json!({"state":"owned_session_not_running"}));
-        }
-        invoke_wsb(&["--raw", "stop", "--id", id])?;
-        if active_id(id)? {
-            return Err("close_not_confirmed");
-        }
-        Ok(json!({"state":"owned_session_closed"}))
+        close_owned(id, invoke_wsb)
     }
 
     fn read_receipt(&self) -> ToolResult {
         self.owned.as_ref().ok_or("no_owned_session")?;
-        let root = self.preset.as_ref().ok_or("preset_not_configured")?;
+        let run = self.preset.as_ref().ok_or("preset_not_configured")?;
+        let root = &run.root;
         let output = root.join("output");
         super::require_directory(root).map_err(|_| "receipt_unavailable")?;
         super::require_directory(&output).map_err(|_| "receipt_unavailable")?;
@@ -320,7 +409,33 @@ impl Service {
         if !value.is_object() {
             return Err("receipt_invalid_json");
         }
-        Ok(project_receipt(&value))
+        let id = self.run_id.as_deref().ok_or("run_binding_missing")?;
+        if value["schema_version"] != 1
+            || value["preset"] != json!(run.preset)
+            || value["run_id"] != id
+        {
+            return Err("receipt_run_mismatch");
+        }
+        let verdict = value["state"].as_str().ok_or("receipt_state_invalid")?;
+        match verdict {
+            "completed" => {
+                let meta = fs::symlink_metadata(output.join(run.preset.artifact()))
+                    .map_err(|_| "artifact_missing")?;
+                if !meta.is_file()
+                    || is_indirect(&meta)
+                    || meta.len() == 0
+                    || !run.preset.verified(&value)
+                {
+                    return Err("receipt_proof_invalid");
+                }
+            }
+            "running" | "failed" if value["passed"] != true => (),
+            _ => return Err("receipt_state_invalid"),
+        }
+        let mut summary = project_receipt(&value);
+        summary["preset"] = json!(run.preset);
+        summary["passed"] = json!(verdict == "completed");
+        Ok(summary)
     }
 }
 
@@ -341,7 +456,7 @@ fn project_receipt(value: &Value) -> Value {
         "scene_reopened",
         "background",
         "geometry_verified",
-        "gui_verified",
+        "roundtrip_verified",
     ] {
         if let Some(flag) = value.get(key).and_then(Value::as_bool) {
             summary.insert(key.into(), json!(flag));
@@ -373,46 +488,75 @@ fn project_receipt(value: &Value) -> Value {
     Value::Object(summary)
 }
 
-fn validate_preset(dir: &Path) -> super::Result<PathBuf> {
-    super::require_directory(dir)?;
-    let canonical = dir.canonicalize().map_err(|e| e.to_string())?;
-    let (profile, xml) = config_and_contents(&canonical, Some(GUEST))?;
-    verify_config(&profile, &xml)?;
-    let entry = fs::symlink_metadata(canonical.join("input").join(GUEST))
-        .map_err(|_| "Missing reviewed input/smoke.cmd")?;
-    if !entry.is_file() || is_indirect(&entry) {
-        return Err("Preset entry must be a regular file.".into());
-    }
-    Ok(canonical)
-}
-
 fn connect_guest(id: &str) -> bool {
     // The RDP client can outlive wsb.exe and retain inherited output pipes.
     // Wait for the launcher status only; don't collect its descendants' output.
     wsb_alias().is_some_and(|cli| {
-        Command::new(cli)
+        let Ok(mut child) = wsb_command(&cli)
             .args(["--raw", "connect", "--id", id])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+            .spawn()
+        else {
+            return false;
+        };
+        wait_for_child(&mut child, Instant::now() + Duration::from_secs(60)).is_ok()
     })
 }
 
 fn invoke_wsb(args: &[&str]) -> std::result::Result<Value, &'static str> {
+    wsb_with_timeout(args, Duration::from_secs(60))
+}
+
+fn wsb_with_timeout(args: &[&str], timeout: Duration) -> ToolResult {
     let cli = wsb_alias().ok_or("wsb_cli_missing")?;
-    let r = Command::new(cli)
+    let mut child = wsb_command(&cli)
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|_| "wsb_command_failed")?;
-    if !r.status.success() {
-        return Err("wsb_command_failed");
+    let mut stdout = child.stdout.take().unwrap().take((FRAME_LIMIT + 1) as u64);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+        let _ = sender.send(result);
+    });
+    let deadline = Instant::now() + timeout;
+    wait_for_child(&mut child, deadline)?;
+    let bytes = receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| "wsb_timeout")?
+        .map_err(|_| "wsb_reply_invalid")?;
+    if bytes.len() > FRAME_LIMIT {
+        return Err("wsb_reply_invalid");
     }
-    if r.stdout.iter().all(u8::is_ascii_whitespace) {
+    if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(Value::Null);
     }
-    serde_json::from_slice(&r.stdout).map_err(|_| "wsb_reply_invalid")
+    serde_json::from_slice(&bytes).map_err(|_| "wsb_reply_invalid")
+}
+
+fn wait_for_child(child: &mut Child, deadline: Instant) -> std::result::Result<(), &'static str> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err("wsb_command_failed"),
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            result => {
+                child.kill().map_err(|_| "wsb_termination_failed")?;
+                child.wait().map_err(|_| "wsb_termination_failed")?;
+                return Err(if result.is_err() {
+                    "wsb_command_failed"
+                } else {
+                    "wsb_timeout"
+                });
+            }
+        }
+    }
 }
 
 fn valid_id(s: &str) -> bool {
@@ -427,7 +571,10 @@ fn valid_id(s: &str) -> bool {
 }
 
 fn list() -> std::result::Result<Vec<String>, &'static str> {
-    let report = invoke_wsb(&["--raw", "list"])?;
+    list_ids(&invoke_wsb(&["--raw", "list"])?)
+}
+
+fn list_ids(report: &Value) -> std::result::Result<Vec<String>, &'static str> {
     let rows = report
         .get("WindowsSandboxEnvironments")
         .and_then(Value::as_array)
@@ -447,9 +594,237 @@ fn active_id(id: &str) -> std::result::Result<bool, &'static str> {
     Ok(list()?.iter().any(|active| active.eq_ignore_ascii_case(id)))
 }
 
+fn close_owned(id: &str, mut invoke: impl FnMut(&[&str]) -> ToolResult) -> ToolResult {
+    let running = |report: &Value| -> std::result::Result<bool, &'static str> {
+        Ok(list_ids(report)?
+            .iter()
+            .any(|active| active.eq_ignore_ascii_case(id)))
+    };
+    if !running(&invoke(&["--raw", "list"])?)? {
+        return Ok(json!({"state":"owned_session_not_running"}));
+    }
+    invoke(&["--raw", "stop", "--id", id])?;
+    if running(&invoke(&["--raw", "list"])?)? {
+        return Err("close_not_confirmed");
+    }
+    Ok(json!({"state":"owned_session_closed"}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn late_start_reclaims_only_the_receipted_guest() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let other = "00000000-0000-0000-0000-000000000002";
+        let mut service = Service::default();
+        let mut stopped = false;
+        let result = service.accept_start(Ok(json!({"Id":id})), true, |args| {
+            if args[1] == "stop" {
+                assert_eq!(args, ["--raw", "stop", "--id", id]);
+                stopped = true;
+                return Ok(Value::Null);
+            }
+            let ids = if stopped {
+                vec![other]
+            } else {
+                vec![id, other]
+            };
+            Ok(json!({"WindowsSandboxEnvironments":ids}))
+        });
+        assert_eq!(result, Err("late_start_cleaned_up"));
+        assert!(stopped && service.owned.is_none());
+        let result = service.accept_start(Ok(json!({"Id":id})), true, |_| Err("wsb_timeout"));
+        assert_eq!(result, Err("late_start_cleanup_unconfirmed"));
+        assert_eq!(service.owned.as_deref(), Some(id));
+    }
+
+    #[test]
+    fn unknown_start_never_adopts_a_listed_guest() {
+        for receipt in [Err("wsb_timeout"), Ok(json!({"Id":"bad"})), Ok(Value::Null)] {
+            let mut service = Service {
+                run_id: Some("test".into()),
+                ..Service::default()
+            };
+            let result = service.accept_start(receipt, true, |_| panic!("no ownership"));
+            assert_eq!(result, Err("start_outcome_unknown"));
+            assert_eq!(service.status().unwrap()["state"], "start_outcome_unknown");
+            assert_eq!(service.close(), Err("no_owned_session"));
+        }
+    }
+
+    #[test]
+    fn cleanup_never_adopts_a_foreign_guest_or_assumes_stop_succeeded() {
+        let owned = "00000000-0000-0000-0000-000000000001";
+        let foreign = "00000000-0000-0000-0000-000000000002";
+        let result = close_owned(owned, |args| {
+            assert_eq!(args, ["--raw", "list"]);
+            Ok(json!({"WindowsSandboxEnvironments":[{"Id":foreign}]}))
+        });
+        assert_eq!(result.unwrap()["state"], "owned_session_not_running");
+        let mut stops = 0;
+        let result = close_owned(owned, |args| {
+            if args[1] == "stop" {
+                assert_eq!(args, ["--raw", "stop", "--id", owned]);
+                stops += 1;
+            }
+            Ok(json!({"WindowsSandboxEnvironments":[owned]}))
+        });
+        assert_eq!(stops, 1);
+        assert_eq!(result, Err("close_not_confirmed"));
+        assert_eq!(
+            close_owned(owned, |_| Ok(json!({}))),
+            Err("list_receipt_invalid")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn expired_deadline_reaps_only_the_spawned_cli_process() {
+        let mut child =
+            std::process::Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe").unwrap())
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Start-Sleep -Seconds 30",
+                ])
+                .spawn()
+                .unwrap();
+        assert_eq!(
+            wait_for_child(&mut child, Instant::now()),
+            Err("wsb_timeout")
+        );
+        assert!(child.try_wait().unwrap().is_some());
+    }
+
+    struct Fixture(PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    fn fixture(preset: Preset) -> (Fixture, Service) {
+        let mut seed = [0; 16];
+        getrandom::fill(&mut seed).unwrap();
+        let root =
+            std::env::temp_dir().join(format!("sandbox-test-{:x}", u128::from_le_bytes(seed)));
+        fs::create_dir(&root).unwrap();
+        super::super::init(&root, None).unwrap();
+        let run = Prepared {
+            root: root.clone(),
+            preset,
+        };
+        let run_id = run.bind().unwrap();
+        assert!(run.bind().is_err());
+        (
+            Fixture(root),
+            Service {
+                preset: Some(run),
+                run_id: Some(run_id),
+                owned: Some("test".into()),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[test]
+    fn receipt_requires_this_generation_and_cannot_promote_a_failure() {
+        let (fixture, service) = fixture(Preset::SevenZip);
+        let file = fixture.0.join("output/receipt.json");
+        assert_eq!(service.read_receipt().unwrap()["state"], "receipt_pending");
+        let mut row =
+            json!({"schema_version":1,"run_id":"stale","preset":"7zip-smoke","state":"running"});
+        let read = |row: &Value| {
+            fs::write(&file, format!("\u{feff}{row}")).unwrap();
+            service.read_receipt()
+        };
+        assert_eq!(read(&row), Err("receipt_run_mismatch"));
+        row["run_id"] = json!(service.run_id);
+        assert_eq!(read(&row).unwrap()["guest_state"], "running");
+        row["preset"] = json!("blender-smoke");
+        assert_eq!(read(&row), Err("receipt_run_mismatch"));
+        row["preset"] = json!("7zip-smoke");
+        row["state"] = json!("failed");
+        row["error"] = json!("secret");
+        row["gui_verified"] = json!(true);
+        assert_eq!(
+            read(&row).unwrap(),
+            json!({"state":"receipt_available","preset":"7zip-smoke","guest_state":"failed","passed":false})
+        );
+        row["passed"] = json!(true);
+        assert_eq!(read(&row), Err("receipt_state_invalid"));
+        row["state"] = json!("completed");
+        assert_eq!(read(&row), Err("artifact_missing"));
+        let artifact = fixture.0.join("output/roundtrip.7z");
+        fs::write(&artifact, b"").unwrap();
+        assert_eq!(read(&row), Err("receipt_proof_invalid"));
+        fs::write(&artifact, b"archive").unwrap();
+        assert_eq!(read(&row), Err("receipt_proof_invalid"));
+        row["roundtrip_verified"] = json!(true);
+        row["artifact"] = json!("roundtrip.7z");
+        assert_eq!(read(&row).unwrap()["passed"], true);
+        fs::write(file, vec![0; RECEIPT_LIMIT as usize + 1]).unwrap();
+        assert_eq!(service.read_receipt(), Err("receipt_rejected"));
+    }
+
+    #[test]
+    fn rejects_wrong_preset_without_contacting_windows() {
+        let (_fixture, mut service) = fixture(Preset::SevenZip);
+        let request = Call {
+            name: "sandbox_start".into(),
+            arguments: Some(json!({"preset":"blender-smoke"})),
+        };
+        assert_eq!(service.call(request), Err("preset_not_configured"));
+    }
+
+    #[test]
+    fn blender_verdict_requires_the_expected_reopened_mesh() {
+        let mut row = json!({"state":"completed","passed":true,"artifact":"sandbox-cube.blend",
+            "scene_saved":true,"scene_reopened":true,"geometry_verified":true,"object_count":1,
+            "blender_version":"5.1.1","proof":{"reopened":true,"object_name":"SandboxProofCube",
+            "type":"MESH","object_count":1,"vertices":8,"blender_version":"5.1.1"}});
+        assert!(Preset::Blender.verified(&row));
+        row["proof"]["vertices"] = json!(7);
+        assert!(!Preset::Blender.verified(&row));
+    }
+
+    #[test]
+    fn rejects_unreviewed_inputs_and_modified_scripts() {
+        let (fixture, _) = fixture(Preset::SevenZip);
+        let source = fixture.0.join("source");
+        fs::create_dir(&source).unwrap();
+        for file in ["7z.exe", "7z.dll"] {
+            fs::write(source.join(file), b"wrong").unwrap();
+        }
+        let dir = fixture.0.join("prepared");
+        let load = || Prepared::load(&dir, Preset::SevenZip, false).err().unwrap();
+        assert!(
+            Prepared::stage(&dir, Preset::SevenZip, &source, false)
+                .err()
+                .unwrap()
+                .contains("SHA-256")
+        );
+        assert!(Prepared::stage(&dir, Preset::SevenZip, &source, false).is_err());
+        fs::write(dir.join("input/smoke.ps1"), "changed").unwrap();
+        assert!(load().contains("smoke.ps1"));
+        fs::write(dir.join("input/extra"), "secret").unwrap();
+        assert!(load().contains("reviewed preset files"));
+    }
+
+    #[test]
+    fn frame_too_large_terminates_without_dispatch() {
+        let mut bytes = vec![b' '; FRAME_LIMIT + 1];
+        bytes.extend_from_slice(b"\n{}\n");
+        let mut response = Vec::new();
+        serve(bytes.as_slice(), &mut response, Service::default()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response).unwrap()["error"]["message"],
+            "Frame exceeds line limit"
+        );
+    }
     fn call(s: &mut Service, method: &str, params: Value) -> Value {
         let frame = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params});
         handle(s, frame.to_string().as_bytes()).unwrap()

@@ -17,6 +17,9 @@ try {
     }
     $zip = [IO.Compression.ZipFile]::OpenRead($candidate.asset)
     try {
+        foreach ($entry in 'presets/7zip-smoke/smoke.ps1','scripts/start-podman-blender.ps1','scripts/test-local.ps1','docs/local-tests.md') {
+            if (!$zip.GetEntry($entry)) { throw "Candidate is missing $entry." }
+        }
         $reader = [IO.StreamReader]::new($zip.GetEntry('release.json').Open())
         try { $manifest = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
         if ($manifest.windows_authenticode -cne 'unsigned' -or $manifest.source_commit -cne $commit) {
