@@ -56,10 +56,12 @@ def run(b, name, seconds):
     if path.exists():
         raise RuntimeError("Use a new trial identity")
     report = dict(engine=name, initial_tool=initial["tool"], scene=b["scene"], trial=b["trial"], planned=len(TRACE), steps=[])
-    recorder = subprocess.Popen(["stagecut","record","--window",str(b["hwnd"]),"--fps","15",
-                                 "--duration-ms",str(seconds*1000),"-o",str(ROOT/f"{label}.mp4"),"--json"],
-                                stdout=(ROOT/f"{label}.record").open("w"))
+    with (ROOT/f"{label}.record").open("w") as log:
+        recorder = subprocess.Popen(["stagecut","record","--window",str(b["hwnd"]),"--fps","15",
+                                     "--duration-ms",str(seconds*1000),"-o",str(ROOT/f"{label}.mp4"),"--json"],
+                                     stdout=log)
     client = None
+    covered = False
     try:
         time.sleep(1.1)
         if recorder.poll() is not None:
@@ -76,6 +78,7 @@ def run(b, name, seconds):
         for index,(tool,y) in enumerate(trace):
             if recorder.poll() is not None:
                 raise RuntimeError("Recording ended before next action")
+            covered = False
             signal.alarm(15)
             step = dict(index=index, tool=tool, ok=False)
             report["steps"].append(step)
@@ -93,6 +96,9 @@ def run(b, name, seconds):
             if e.get("ns",0) <= start or e.get("tool") != tool:
                 raise RuntimeError(f"Unexpected Blender event: {e}")
             end = time.monotonic_ns()
+            covered = recorder.poll() is None
+            if not covered:
+                raise RuntimeError("Recording ended before final confirmation")
             step.update(ok=True, effect_ms=round((e["ns"]-start)/1e6,3),
                         loop_ms=round((end-start)/1e6,3))
             if index == 0:
@@ -103,6 +109,8 @@ def run(b, name, seconds):
         report["error"] = str(exc)[:600]
     finally:
         signal.alarm(0)
+        # An exit during teardown cannot invalidate a confirmed final frame.
+        covered = covered or recorder.poll() is None
         if client:
             try:
                 client.close()
@@ -110,9 +118,9 @@ def run(b, name, seconds):
                 report["cleanup_error"] = str(exc)[:300]
         report["recorded"] = False
         try:
-            if recorder.poll() is not None:
-                raise RuntimeError("Recording ended before final confirmation")
-            report["recorded"] = recorder.wait(timeout=seconds+10) == 0
+            report["recorded"] = recorder.wait(timeout=seconds+10) == 0 and covered
+            if not report["recorded"]:
+                raise RuntimeError("Incomplete recording")
         except Exception as exc:
             report["record_error"] = str(exc)[:250]
             if recorder.poll() is None:

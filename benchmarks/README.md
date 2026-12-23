@@ -10,7 +10,9 @@ packaging reports.
 
 Use the same reference, model and `trial.py --seed` across engines for paired comparisons. The default base seed is 1000, incremented once per round. Earlier runs with engine-specific seeds belong in separate groups. The transport test now requests zero additional delay for all modes and waits 550 ms outside the timed action before checking the effect. Keep previous timings separate.
 
-Build the DiveMakeup keyboard adapter from the pinned executor source in the registry. Use the Go build steps in `assembly/prepare.ps1` with `freeform/keyboard/makeup.go` in place of `drivers/driver.go`. Supply the resulting `makeup` binary to the freeform image. The controller requires the adapter to acknowledge the guest PID and window binding before accepting keys. Older images without that handshake are rejected.
+Build the DiveMakeup keyboard adapter from the pinned executor source in the registry. Use the Go build steps in `assembly/prepare.ps1` with `freeform/keyboard/makeup.go` in place of `drivers/driver.go`. Supply the resulting `makeup` binary to the freeform image. The controller requires the adapter to acknowledge the guest PID and window binding before accepting keys. Older images without that handshake are rejected. Copy the shared X11 target checks from `assembly/drivers/target.go` for both builds. The assembly recipe includes this step.
+
+Freefall, DeskDive, Anil and the two other Freefall clients use a guest-side wrapper to check the active XID and PID before and after every chord. These checks add latency. A separate driver connection cannot make the check and delivery atomic. Only use these adapters with a single application on an isolated test display. Never retry uncertain input.
 
 Freefall uses `clients/core` and `clients/linux` from the walidboulanouar workspace. The separate `ffclient` uses the colonelpanic8 Linux client. The registry hashes identify the local test binaries. They do not establish reproducible builds.
 

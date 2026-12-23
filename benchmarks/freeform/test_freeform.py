@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import controller
+import guest_keyboard as guard
 import planner
 import transport
 import trial
@@ -28,7 +29,7 @@ class FreeformTests(unittest.TestCase):
             patch("controller.recheck"),
             patch.object(controller.Live, "open") as launch,
             patch("controller.reap"),
-            patch("controller.exchange", return_value=b"ok\\n"),
+            patch("controller.exchange", return_value=b"ok\n"),
         ):
             live = controller.Live(self.folder, "makeup")
             self.addCleanup(live.resources.close)
@@ -48,6 +49,15 @@ class FreeformTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "target-bound"):
                 live.start()
             launch.assert_called_with(["/opt/keys/makeup", "89", "42"])
+
+    def test_global_driver_stops_on_focus_or_pid_drift(self):
+        for responses in ([43], [42, 90], [42, 89, 42, 89, 43]):
+            driver = Mock()
+            driver.stdout.readline.return_value = b"ok\n"
+            with patch("guest_keyboard.subprocess.check_output", side_effect=responses):
+                with self.assertRaisesRegex(RuntimeError, "target changed"):
+                    guard.deliver(driver, 89, 42, ["A", "B"])
+            self.assertEqual(driver.stdin.write.call_count, int(len(responses) > 2))
 
     def test_stalled_transport_is_reaped(self):
         with subprocess.Popen(

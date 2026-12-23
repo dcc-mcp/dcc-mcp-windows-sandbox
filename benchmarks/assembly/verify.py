@@ -28,7 +28,9 @@ def verify_video(folder, r):
     points = r["markers"]
     width, height = 184, 480
     ox, oy = 64, 230
-    if not points or any(not (ox <= x < ox + width and oy <= y < oy + height) for x,y in points):
+    if not points or any(
+        not (ox <= x < ox + width and oy <= y < oy + height) for x, y in points
+    ):
         raise ValueError("Palette is outside the recorded crop")
     size = width * height * 3
     frames = 0
@@ -97,12 +99,23 @@ def verify(folder, reference, video_only):
     (folder / "visual.json").unlink(missing_ok=True)
     if not video_only:
         (folder / "verified.json").unlink(missing_ok=True)
-    v = verify_video(folder, r)
+    try:
+        v = verify_video(folder, r)
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.SubprocessError,
+    ) as exc:
+        v = dict(
+            trial=b["trial"], matched=False, video_sha256=None, error=type(exc).__name__
+        )
     (folder / "visual.json").write_text(json.dumps(v, indent=2))
-    print(folder, "video", v["matched"], "missing", v["missing"], flush=True)
-    if not v["matched"]:
-        raise ValueError("Recording does not match this attempt")
+    print(folder.name, "video", v["matched"], "missing", v.get("missing"), flush=True)
     if not r["complete"] or video_only:
+        if not v["matched"]:
+            raise ValueError("Recording does not match this attempt")
         return
     n = b["stage_count"]
     if (
@@ -144,12 +157,15 @@ def verify(folder, reference, video_only):
         and all(audit["checks"].values())
     )
     final = dict(
-        **audit, reopened=ok, reopen_and_render_s=elapsed,
-        video_verified=v["matched"], video_sha256=v["video_sha256"]
+        **audit,
+        reopened=ok,
+        reopen_and_render_s=elapsed,
+        video_verified=v["matched"],
+        video_sha256=v["video_sha256"],
     )
     (folder / "verified.json").write_text(json.dumps(final, indent=2))
     print(
-        folder,
+        folder.name,
         "reopen",
         ok,
         "meshes",
@@ -160,6 +176,8 @@ def verify(folder, reference, video_only):
     )
     if not ok:
         raise ValueError("Saved result does not match this trial")
+    if not v["matched"]:
+        raise ValueError("Recording does not match this attempt")
 
 
 if __name__ == "__main__":

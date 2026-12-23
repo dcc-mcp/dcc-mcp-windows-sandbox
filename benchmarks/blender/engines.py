@@ -52,7 +52,8 @@ class Engine:
         return result
 
     def start(self):
-        pass
+        if self.name == "makeup" and self.child.stdout.readline(32).strip() != "bound":
+            raise RuntimeError("Missing target-bound pointer adapter")
 
     def click(self, x, y):
         if self.name in ("valen", "opensky", "makeup"):
@@ -241,7 +242,7 @@ def connect(name, b):
     if name == "opensky":
         return Engine(b, ["node", "/tmp/sky.cjs", *ids], name)
     if name == "makeup":
-        return Engine(b, ["/opt/divemakeup"], name)
+        return Engine(b, ["/opt/divemakeup", *ids], name)
     if name == "think":
         return Engine(
             b,

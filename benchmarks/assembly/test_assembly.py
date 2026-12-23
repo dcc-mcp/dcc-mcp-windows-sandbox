@@ -7,7 +7,7 @@ import sys
 import io
 import hashlib
 from host import upload
-from verify import verify_video
+from verify import verify, verify_video
 from pathlib import Path
 from PIL import Image, ImageDraw
 from plan import validate
@@ -163,6 +163,48 @@ class AggregateTests(unittest.TestCase):
             json.dumps(dict(trial="a", matched=False, video_sha256=digest))
         )
         self.assertFalse(evidence(self.folder)["valid"])
+
+    def test_video_failure_keeps_reopen_evidence_and_counts_as_failure(self):
+        ref = self.folder / "reference.png"
+        ref.write_bytes(b"input")
+        candidate = self.folder / "candidate.blend"
+        candidate.write_bytes(b"fixture")
+        b = json.loads((self.folder / "binding.json").read_text())
+        b.update(stage_count=1, source=sha(ref))
+        (self.folder / "binding.json").write_text(json.dumps(b))
+        (self.folder / "events.jsonl").write_text(
+            json.dumps(dict(empty=True, trial="a", buttons=["Save model"]))
+            + "\n"
+            + json.dumps(dict(step=0, before=0, after=0, name="Save model"))
+        )
+        self.report.update(
+            **b,
+            complete=True,
+            recorded=True,
+            actions=[dict(index=0, ok=True, tool="Save model", visible_ms=1)],
+        )
+        self.save()
+        self.assertFalse(evidence(self.folder)["valid"])
+        audit = dict(
+            trial="a",
+            driver="dcc",
+            planner="test",
+            assembly_steps=0,
+            decisions=json.dumps(OPTIONS),
+            candidate_sha256=sha(candidate),
+            mesh_objects=1,
+            checks={"mesh": True},
+        )
+        (self.folder / "audit.json").write_text(json.dumps(audit))
+        with patch("verify.guest", return_value=1.2) as reopen:
+            with self.assertRaisesRegex(ValueError, "Recording"):
+                verify(self.folder, ref, False)
+            reopen.assert_called_once()
+        result = evidence(self.folder)
+        self.assertTrue(result["reopened"])
+        self.assertFalse(result["valid"])
+        self.assertFalse(result["recording_verified"])
+        self.assertIsNone(result["assembly_ms"])
 
     def test_non_prefix_video_frame_rejected(self):
         (self.folder / "stagecut.log").write_text(

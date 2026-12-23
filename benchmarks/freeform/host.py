@@ -46,6 +46,7 @@ def prepare(folder,image):
         import shutil
         with tempfile.TemporaryDirectory() as tmp:
             stage=Path(tmp)
+            shutil.copyfile(HERE/"guest_keyboard.py",stage/"guard.py")
             (stage/"start.sh").write_bytes((HERE/"guest.sh").read_text().encode())
             for src,dst,digest in (("fixture.blend","blank.blend","bb108c24dbf931bf94c53a303c6030751d1a7a3af2a6c3e4f16b15d6457c0070"),
                                     ("userpref.blend","userpref.blend","d4e20c1701c8be9888fd37fb9ceaac31584ad3aec6aabccc38200a55b11e25ec")):

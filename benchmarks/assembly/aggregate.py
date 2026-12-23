@@ -59,29 +59,44 @@ def evidence(folder):
         "stage_count"
     ]:
         raise ValueError("Wrong operation order")
-    verified = [r for r in rows if r["ok"]]
+    verified = [r for r in rows if r["ok"] is True]
+    video = folder / "build.mp4"
+    candidate = folder / "candidate.blend"
+    try:
+        audit = load(folder / "verified.json")
+        if not isinstance(audit, dict):
+            raise ValueError("Invalid audit")
+        reopened = (
+            audit.get("reopened") is True
+            and audit.get("trial") == binding["trial"]
+            and audit.get("candidate_sha256") == sha(candidate)
+        )
+    except (OSError, ValueError):
+        audit = {}
+        reopened = False
+    try:
+        visual = load(folder / "visual.json")
+        recording = (
+            isinstance(visual, dict)
+            and visual.get("matched") is True
+            and visual.get("trial") == binding["trial"]
+            and audit.get("video_verified") is True
+            and video.is_file()
+            and video.stat().st_size > 0
+            and audit.get("video_sha256") == visual.get("video_sha256") == sha(video)
+        )
+    except (OSError, ValueError):
+        recording = False
     ok = (
-        report["complete"]
-        and report["recorded"]
-        and len(verified) == report["stage_count"]
+        report["complete"] is True
+        and report.get("recorded") is True
+        and len(verified) == report["stage_count"] > 0
         and not report.get("close_error")
         and not report.get("error")
         and not report.get("record_error")
+        and reopened
+        and recording
     )
-    audit = {}
-    if ok:
-        audit = load(folder / "verified.json")
-        visual = load(folder / "visual.json")
-        ok = (
-            visual.get("matched") is True
-            and visual.get("trial") == binding["trial"]
-            and audit.get("video_sha256") == visual.get("video_sha256") == sha(folder / "build.mp4")
-            and audit["reopened"]
-            and audit["video_verified"]
-            and audit["trial"] == binding["trial"]
-            and audit["candidate_sha256"] == sha(folder / "candidate.blend")
-            and (folder / "build.mp4").stat().st_size > 0
-        )
     warm = [
         row["visible_ms"]
         for row in verified
@@ -102,6 +117,8 @@ def evidence(folder):
         controller_version=VERSIONS[report["engine"]],
         profile=report.get("feedback_profile"),
         valid=ok,
+        reopened=reopened,
+        recording_verified=recording,
         plan_hash=binding["plan_hash"],
         blender_ms=binding["blender_start_ms"],
         binding_ms=binding["binding_total_ms"],
@@ -115,11 +132,13 @@ def evidence(folder):
         save_ms=rows[-1]["visible_ms"] if ok else None,
         assembly_ms=report.get("assembly_ms") if ok else None,
         reopen_s=audit.get("reopen_and_render_s"),
-        verified_meshes=audit.get("mesh_objects"),
+        verified_meshes=audit.get("mesh_objects") if reopened else None,
         vision_reads=sum(r.get("reads", 0) for r in verified),
         sampled_steps=sum(bool(r.get("sampled")) for r in verified),
         bytes_received=report.get("sensor_bytes"),
-        error=report.get("error"),
+        error=report.get("error")
+        or report.get("record_error")
+        or report.get("close_error"),
         parts={
             k: stats([r[k] for r in verified if r["tool"] != "Save model"])
             for k in ("ack_ms", "press_ms", "geometry_ms", "visible_ms")
@@ -236,9 +255,10 @@ def write_summary(root, folders):
         w = row["warm"]
         med = f"{w['median']:.0f} ms" if w else "—"
         tail = f"{w['p95']:.0f} ms" if w else "—"
-        audit = f"[通过]({folder}/verified.json)" if row["valid"] else "未通过"
+        audit = f"[通过]({folder}/verified.json)" if row["reopened"] else "未通过"
+        video = f"[MP4]({folder}/build.mp4)" if row["recording_verified"] else "未通过"
         md.append(
-            f"| {row['label']} {row['controller_version']} ({folder}) | {sec(row['blender_ms'])} | {sec(row['first_ms'])} | {med} | {tail} | {sec(row['assembly_ms'])} | {row['completed']}/{row['planned']} | {audit} | [MP4]({folder}/build.mp4) |"
+            f"| {row['label']} {row['controller_version']} ({folder}) | {sec(row['blender_ms'])} | {sec(row['first_ms'])} | {med} | {tail} | {sec(row['assembly_ms'])} | {row['completed']}/{row['planned']} | {audit} | {video} |"
         )
     if result["pairs"]:
         before, after = totals["full"], totals["adaptive"]
@@ -246,7 +266,7 @@ def write_summary(root, folders):
             "",
             "## DCC-CUA 视觉反馈对照",
             "",
-            f"{before['trials']} 轮配对试验中，连续读图共 {before['reads']} 次，自适应读图共 {after['reads']} 次。响应数据量从 {before['bytes']/1e6:.1f} MB 变为 {after['bytes']/1e6:.1f} MB，建模总耗时中位数从 {before['median_ms']/1000:.2f} 秒变为 {after['median_ms']/1000:.2f} 秒。",
+            f"{before['trials']} 轮配对试验中，连续读图共 {before['reads']} 次，自适应读图共 {after['reads']} 次。响应数据量从 {before['bytes'] / 1e6:.1f} MB 变为 {after['bytes'] / 1e6:.1f} MB，建模总耗时中位数从 {before['median_ms'] / 1000:.2f} 秒变为 {after['median_ms'] / 1000:.2f} 秒。",
             "",
             "按每对独立运行比较。传输量是控制器收到的本地响应字节，包含截图和协议数据。下表只统计建模阶段。",
             "",

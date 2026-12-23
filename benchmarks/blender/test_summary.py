@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
+import trial
 from summarize import stats, summarize
 
 
@@ -78,6 +80,35 @@ class EvidenceTests(unittest.TestCase):
             out.write('{"tool":"builtin.move"}\n')
         with self.assertRaisesRegex(ValueError, "Blender tool log"):
             self.summarize()
+
+    def test_recording_may_end_during_client_teardown(self):
+        recorder = Mock()
+        recorder.poll.return_value = None
+        recorder.wait.return_value = 0
+        client = Mock()
+        client.click.return_value = None
+        client.close.side_effect = lambda: setattr(recorder.poll, "return_value", 0)
+        initial = dict(tool="builtin.select_box", mode="OBJECT")
+        effect = dict(tool="builtin.move", ns=2)
+        with (
+            patch.object(trial, "ROOT", self.root),
+            patch.object(trial, "TRACE", [("builtin.move", 182)]),
+            patch.object(trial, "verify_guest"),
+            patch.object(
+                trial, "last", side_effect=[initial, initial, initial, effect]
+            ),
+            patch.object(trial, "connect", return_value=client),
+            patch.object(trial, "Path", return_value=Mock()),
+            patch.object(trial, "sys", argv=["test"]),
+            patch.object(trial, "signal"),
+            patch.object(trial, "time") as clock,
+            patch.object(trial.subprocess, "Popen", return_value=recorder),
+        ):
+            clock.monotonic_ns.return_value = 1
+            clock.monotonic.return_value = 0
+            trial.run(dict(scene="scene", trial="trial", hwnd=42), "reuse", 15)
+        self.assertTrue(json.loads((self.root / "reuse.json").read_text())["recorded"])
+        client.close.assert_called_once()
 
     def test_nearest_rank_p95(self):
         self.assertEqual(stats(range(1, 21)), dict(n=20, p50=10.5, p95=19))

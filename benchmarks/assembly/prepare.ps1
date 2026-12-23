@@ -23,6 +23,8 @@ $archive = Join-Path $root 'makeup.tar'
 Export-DriverSource $DiveMakeup '56f29b57d9ab7266b5fa34ed3cce9af9509fbb7d' $archive @('internal','go.mod','go.sum')
 tar -xf $archive -C $goDir
 if ($LASTEXITCODE) {throw 'Cannot unpack DiveMakeup'}
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'drivers/target.go') -Destination (Join-Path $goDir 'internal/executor/rover_target_linux.go')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'drivers/target_test.go') -Destination (Join-Path $goDir 'internal/executor/rover_target_linux_test.go')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'drivers/driver.go') -Destination (Join-Path $goDir 'internal/executor/rover_trial_linux.go')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'drivers/main.go') -Destination $goDir
 $prior = @($env:GOOS,$env:GOARCH,$env:CGO_ENABLED)

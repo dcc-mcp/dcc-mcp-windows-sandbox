@@ -16,7 +16,7 @@ Use a fresh evidence directory when rechecking archived attempts. Verification b
 
 ## Reproduce on the Windows host
 
-Use PowerShell 7, Python 3.12, local Git and gh, Podman, FFmpeg, vx, a reviewed local llama.cpp multimodal CLI and the [Blender image described here](../../docs/local-tests.md). The benchmark base can be built with [the previous image recipe](../blender/prepare.ps1). The native DCC-CUA, StageCut, Blender and all third-party packages stay local. Only the preparation phase fetches dependencies. Inspect source, hashes and licenses before use.
+Use PowerShell 7, Python 3.12, local Git and gh, Podman, FFmpeg, vx, a reviewed local llama.cpp multimodal CLI and the [Blender image described here](../../docs/local-tests.md). The benchmark base can be built with [the previous image recipe](../blender/prepare.ps1). The native DCC-CUA, StageCut, Blender and all third-party packages stay local. To test the pointer binding on Linux without a desktop, run `go test ./internal/executor -run ^TestTrialWindowFence$` from the prepared `src` directory. The test uses a synthetic X11 peer. Only the preparation phase fetches dependencies. Inspect source, hashes and licenses before use.
 
 The benchmark used llama.cpp build 13594 on the CPU with 8 threads. Put both files from the pinned Qwen revision in a model directory and supply the Kestrel concept matching the hash in `host.py`. Reuse the resulting plan for every driver.
 

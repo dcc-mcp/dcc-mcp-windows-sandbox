@@ -9,6 +9,7 @@ import threading
 from contextlib import ExitStack
 
 from host import owned,pod,recheck
+from guest_keyboard import DRIVERS
 
 SHAPES=("cube","cylinder","cone","uv sphere","ico sphere","torus")
 ROW=re.compile(r"([a-z][a-z0-9-]{0,15}): Add (Cube|Cylinder|Cone|UV Sphere|Ico Sphere|Torus) (.+)")
@@ -177,15 +178,15 @@ class Live:
             cmd={"think":["/usr/lib/openSkydive/bridge/runtime/bin/python3","-u","/opt/keys/think.py",pid,xid],
                  "valen":["node","/opt/keys/native.cjs","valen",pid,xid],
                  "opensky":["node","/opt/keys/native.cjs","opensky",pid,xid],
-                 "desk":["/opt/keys/desk"],"makeup":["/opt/keys/makeup",pid,xid],
-                 "anil":["/opt/keys/anil"],"freefall":["/opt/keys/freefall"],"ffwin":["/opt/keys/ffwin"],
-                 "ffclient":["/opt/keys/ffclient"],"icode":["/opt/keys/icode",hex(self.xid)],
+                 **{name:["python3","-I","/tmp/guard.py",name,pid,xid] for name in DRIVERS},
+                 "makeup":["/opt/keys/makeup",pid,xid],
+                 "icode":["/opt/keys/icode",hex(self.xid)],
                  "mini":["/usr/lib/openSkydive/bridge/runtime/bin/python3","-u","/opt/keys/more.py","mini",pid,xid],
                  "local":["/usr/lib/openSkydive/bridge/runtime/bin/python3","-u","/opt/keys/more.py","local",pid,xid]}[self.engine]
             self.driver=self.open(cmd)
             self.resources.callback(reap, self.driver)
-            if self.engine == "makeup" and exchange(self.driver, None, timeout=5).strip() != b"bound":
-                raise RuntimeError("Missing target-bound DiveMakeup adapter")
+            if self.engine in DRIVERS | {"makeup"} and exchange(self.driver, None, timeout=5).strip() != b"bound":
+                raise RuntimeError("Missing target-bound keyboard adapter")
         return self.snap()
 
     def frame(self,reply):
