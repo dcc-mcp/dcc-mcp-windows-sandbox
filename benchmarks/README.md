@@ -8,6 +8,12 @@ Freefall, MiniSkydive, localdive, iCode Dive and related transports. The
 Ollama and the future ONNX adapter. Run the sensitive-content scan before
 packaging reports.
 
+Use the same reference, model and `trial.py --seed` across engines for paired comparisons. The default base seed is 1000, incremented once per round. Earlier runs with engine-specific seeds belong in separate groups. The transport test now requests zero additional delay for all modes and waits 550 ms outside the timed action before checking the effect. Keep previous timings separate.
+
+Build the DiveMakeup keyboard adapter from the pinned executor source in the registry. Use the Go build steps in `assembly/prepare.ps1` with `freeform/keyboard/makeup.go` in place of `drivers/driver.go`. Supply the resulting `makeup` binary to the freeform image. The controller requires the adapter to acknowledge the guest PID and window binding before accepting keys. Older images without that handshake are rejected.
+
+Freefall uses `clients/core` and `clients/linux` from the walidboulanouar workspace. The separate `ffclient` uses the colonelpanic8 Linux client. The registry hashes identify the local test binaries. They do not establish reproducible builds.
+
 The following diagnostics remain independent. Keep the fixed UI trace, the geometry submission and OSWorld scores separate.
 
 ## 1. Native control trace

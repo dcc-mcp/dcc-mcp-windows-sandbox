@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from summarize import validate_trace
 
 TOOLS = {108:"builtin.select_box",182:"builtin.move",220:"builtin.rotate",256:"builtin.scale"}
 
@@ -30,9 +31,13 @@ def verify(path):
         active=max(scores,key=scores.get)
         if scores[active]>24 and (not changes or active!=changes[-1]["tool"]):
             changes.append(dict(tool=active,frame=start//stride))
-    expected=["builtin.select_box"]+[row["tool"] for row in receipt["steps"] if row["ok"]]
+    try:
+        validate_trace(receipt, [c["tool"] for c in changes])
+        matched = True
+    except ValueError:
+        matched = False
     result=dict(engine=receipt["engine"],frames=len(raw)//stride,transitions=changes,
-                matches=[c["tool"] for c in changes]==expected,duplicated=source["duplicated_frames"])
+                matches=matched,duplicated=source["duplicated_frames"])
     print(path.name,result["matches"],result["frames"],len(changes)-1)
     path.with_suffix(".visual.json").write_text(json.dumps(result,indent=2))
     return result["matches"]

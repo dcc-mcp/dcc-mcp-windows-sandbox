@@ -65,12 +65,18 @@ def evidence(folder):
         and report["recorded"]
         and len(verified) == report["stage_count"]
         and not report.get("close_error")
+        and not report.get("error")
+        and not report.get("record_error")
     )
     audit = {}
     if ok:
         audit = load(folder / "verified.json")
+        visual = load(folder / "visual.json")
         ok = (
-            audit["reopened"]
+            visual.get("matched") is True
+            and visual.get("trial") == binding["trial"]
+            and audit.get("video_sha256") == visual.get("video_sha256") == sha(folder / "build.mp4")
+            and audit["reopened"]
             and audit["video_verified"]
             and audit["trial"] == binding["trial"]
             and audit["candidate_sha256"] == sha(folder / "candidate.blend")
@@ -99,15 +105,15 @@ def evidence(folder):
         plan_hash=binding["plan_hash"],
         blender_ms=binding["blender_start_ms"],
         binding_ms=binding["binding_total_ms"],
-        first_ms=report.get("first_action_ms"),
+        first_ms=report.get("first_action_ms") if ok else None,
         first_frame_ms=report.get("first_frame_ms"),
         attempted=len(rows),
         completed=len(verified),
         planned=report["stage_count"],
         remaining=report["stage_count"] - len(rows),
-        warm=stats(warm),
+        warm=stats(warm) if ok else None,
         save_ms=rows[-1]["visible_ms"] if ok else None,
-        assembly_ms=report.get("assembly_ms"),
+        assembly_ms=report.get("assembly_ms") if ok else None,
         reopen_s=audit.get("reopen_and_render_s"),
         verified_meshes=audit.get("mesh_objects"),
         vision_reads=sum(r.get("reads", 0) for r in verified),

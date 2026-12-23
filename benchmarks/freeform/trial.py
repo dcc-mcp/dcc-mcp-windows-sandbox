@@ -1,5 +1,6 @@
 """Model sees two images. Its entire action surface is validated UI key presses."""
 import argparse
+import re
 import json
 from pathlib import Path
 import time
@@ -15,9 +16,10 @@ def attempt(v,ref,folder,engine,seed):
     report=dict(model=v.model,engine=engine,seed=seed,rounds=[],steps=[],success=False)
     path=folder/"trial.json"
     path.touch(exist_ok=False)
-    c=Live(folder,engine)
+    c=None
     recording=False
     try:
+        c=Live(folder,engine)
         report.update(binding=c.b,model_load_s=v.load_seconds)
         initial=c.start()
         report["client_ms"]=ms(start)
@@ -59,8 +61,8 @@ def attempt(v,ref,folder,engine,seed):
         report["elapsed_s"]=round(time.monotonic()-start,3)
         time.sleep(.55)
         (folder/"final.png").write_bytes(c.snap())
-        c.finish_record("take")
         recording=False
+        c.finish_record("take")
         pod("cp",c.cid+":/tmp/fixture.blend",folder.resolve()/"result.blend")
         digest=sha(folder/"result.blend")
         if digest==(folder/"original.sha256").read_text().split()[0]:
@@ -73,7 +75,9 @@ def attempt(v,ref,folder,engine,seed):
         report.update(success=True,sha256=digest,reopen_ms=ms(before))
     except Exception as exc:
         report["error"]=str(exc)[:420]
-        print(folder,report["error"],flush=True)
+        print(folder.name,type(exc).__name__,flush=True)
+        if c is None:
+            return
         try:
             (folder/"failure.png").write_bytes(c.snap())
         except Exception as failure:
@@ -85,11 +89,13 @@ def attempt(v,ref,folder,engine,seed):
             except Exception as exc:
                 report["record_error"]=str(exc)[:220]
         try:
-            c.close()
+            if c is not None:
+                c.close()
         except Exception as exc:
+            report["success"]=False
             report["cleanup_error"]=str(exc)[:220]
         path.write_text(json.dumps(report,indent=2))
-        print(folder,report["success"],report.get("elapsed_s"),len(report["steps"]),flush=True)
+        print(folder.name,report["success"],report.get("elapsed_s"),len(report["steps"]),flush=True)
 
 
 if __name__=="__main__":
@@ -97,11 +103,14 @@ if __name__=="__main__":
     p.add_argument("model",choices=["2b","3b","4b"])
     p.add_argument("reference",type=Path)
     p.add_argument("trials",nargs="+")
+    p.add_argument("--seed",type=int,default=1000)
     p.add_argument("--weights",type=Path,default=Path("target/vision"))
     p.add_argument("--root",type=Path,default=Path("target/freeform"))
     args=p.parse_args()
+    if not all(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", tag) for tag in args.trials):
+        p.error("Use simple trial names")
     with LocalVision(args.weights,args.model,args.root/(args.trials[0]+"-model.log")) as vlm:
         for tag in args.trials:
             engine=tag.split("-")[0]
-            seed=1000+["dcc","opensky","valen","makeup","think","desk","anil","ffclient","ffwin","freefall","icode","mini","local"].index("dcc" if engine=="mcp" else engine)*19
+            seed=args.seed
             attempt(vlm,args.reference,args.root/tag,engine,seed)

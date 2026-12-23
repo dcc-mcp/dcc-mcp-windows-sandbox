@@ -4,5 +4,5 @@ USER root
 ADD sky.tar /opt/opensky/
 COPY xdotool.deb /tmp/xdotool.deb
 COPY makeup /opt/divemakeup
-RUN dpkg-deb -x /tmp/xdotool.deb / && chmod 755 /opt/divemakeup && node -e "require('/opt/opensky/app/linux.js')" && test -x /usr/bin/xdotool
+RUN dpkg-deb -x /tmp/xdotool.deb / && chmod 755 /opt/divemakeup && node -e "require('/opt/opensky/app/linux.js')" && xvfb-run -a --server-args="-screen 0 640x480x24 -nolisten tcp" xdotool version
 USER ubuntu

@@ -24,6 +24,10 @@ jobs:
           python -B -m unittest discover -s benchmarks/blender
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -B -m unittest discover -s benchmarks/assembly
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B -m unittest discover -s benchmarks/freeform
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -B -m unittest discover -s benchmarks -p test_gates.py
       - name: Clippy
         run: cargo +stable clippy --locked --all-targets -- -D warnings
       - name: Check candidate packing and reject missing or tampered provenance

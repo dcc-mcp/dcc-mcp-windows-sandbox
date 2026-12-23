@@ -55,9 +55,16 @@ def main():
     vm_verified = bool(args.vm and args.vm.is_file() and args.vm.stat().st_size == docker["artifact_size"]
                        and "sha256:" + digest(args.vm) == docker["artifact_sha256"])
     web = False
-    if args.web:
-        head = subprocess.check_output(["git","-C",str(args.web),"rev-parse","HEAD"], text=True).strip()
-        web = head == release["website_code"]["commit"]
+    if args.web and args.web.is_dir():
+        try:
+            result = subprocess.run(
+                ["git", "-C", str(args.web), "rev-parse", "--show-toplevel", "HEAD"],
+                capture_output=True, text=True, timeout=10, check=True,
+            )
+            top, head = result.stdout.splitlines()
+            web = Path(top).resolve() == args.web.resolve() and head == release["website_code"]["commit"]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            web = False
     summary = dict(release=RELEASE, task_count=len(files), task_files_verified=matched,
                    vm_verified=vm_verified, runtime_image=docker["runtime_image"],
                    web_revision_matches=web, assets_present=bool(args.assets and args.assets.is_dir()

@@ -25,7 +25,11 @@ def pair(x):
 deps = bpy.context.evaluated_depsgraph_get()
 invalid = []
 triangles = 0
+plan = root / "expected.json"
+settings = json.loads(plan.read_text()) if plan.exists() else None
+smooth = settings is not None and settings["treads"] == "smooth"
 touch = []
+treads = [obj for obj in mesh if obj.name.split(".")[0] == "Chevron"]
 for obj in mesh:
     m = bmesh.new()
     m.from_object(obj, deps)
@@ -37,7 +41,7 @@ for obj in mesh:
     ):
         invalid.append(obj.name)
     triangles += sum(len(f.verts) - 2 for f in m.faces)
-    if obj.name.startswith("Chevron"):
+    if obj in (wheels if smooth else treads) and m.verts:
         touch.append(min((obj.matrix_world @ v.co).z for v in m.verts))
     m.free()
 checks = {
@@ -54,6 +58,22 @@ checks = {
     "solid_meshes": len(mesh) > 0 and not invalid,
     "editable": any(o.modifiers.get("Machined chamfer") for o in mesh),
 }
+if settings is not None:
+    # Only the verifier supplies expected.json. The candidate cannot choose its rubric.
+    for key in ("six_wheels", "three_paired_axles", "binocular_pair", "cargo_and_winch"):
+        del checks[key]
+    checks.update(
+        wheel_count=len(wheels) == settings["axles"] * 2 and max(widths) - min(widths) < 0.03,
+        paired_axles=len(axles) == settings["axles"] and all(pair(x) for x in axles),
+        optics=len(lenses) == settings["lenses"]
+        and (len(lenses) == 1 or lenses[0].location.y * lenses[1].location.y < 0),
+        tow=scene.objects.get("Tow mount") is not None,
+        cargo=("Hard case" in scene.objects) == settings["cargo"],
+        winch=("Winch barrel" in scene.objects) == settings["winch"],
+        antenna=("Whip" in scene.objects) == settings["antenna"],
+        tread_style=not treads if smooth else len(treads) == 48 * len(wheels),
+        ground=bool(touch) and (all(abs(z) < 0.02 for z in touch) if smooth else abs(min(touch)) < 0.02),
+    )
 receipt = dict(
     checks=checks,
     mesh_objects=len(mesh),

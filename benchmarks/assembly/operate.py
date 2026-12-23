@@ -74,6 +74,37 @@ def deadline(*_):
     raise TimeoutError("No acknowledgement, execution uncertain")
 
 
+def finalize(report, rec, driver, sensor, inspect):
+    try:
+        if rec:
+            report["recorded"] = False
+            try:
+                time.sleep(1.4)
+                if rec.poll() is not None:
+                    raise RuntimeError("Recording ended before the final effect")
+                rec.send_signal(signal.SIGINT)
+                report["recorded"] = (
+                    rec.wait(timeout=35) == 0
+                    and (ROOT / "build.mp4").stat().st_size > 0
+                )
+                if not report["recorded"]:
+                    raise RuntimeError("Recording missing or invalid")
+            except Exception as exc:
+                report["record_error"] = str(exc)[:220]
+                if rec.poll() is None:
+                    rec.kill()
+                    rec.wait(timeout=5)
+    finally:
+        for worker in [driver] if sensor is driver else [driver, sensor]:
+            if worker:
+                try:
+                    worker.close()
+                except Exception as exc:
+                    report["close_error"] = str(exc)[:220]
+        if not inspect:
+            (ROOT / "report.json").write_text(json.dumps(report, indent=2))
+
+
 def assemble(b, inspect):
     initial = check(b)
     name = b["engine"]
@@ -90,25 +121,26 @@ def assemble(b, inspect):
     driver = sensor = rec = None
     if not inspect:
         (ROOT / "report.json").touch(exist_ok=False)
-        rec = subprocess.Popen(
-            [
-                "stagecut",
-                "record",
-                "--window",
-                str(b["hwnd"]),
-                "--fps",
-                "15",
-                "--duration-ms",
-                "145000",
-                "-o",
-                str(ROOT / "build.mp4"),
-                "--json",
-            ],
-            stdout=(ROOT / "stagecut.log").open("w"),
-            stderr=(ROOT / "stagecut.err").open("w"),
-        )
-        time.sleep(1.15)
     try:
+        if not inspect:
+            rec = subprocess.Popen(
+                [
+                    "stagecut",
+                    "record",
+                    "--window",
+                    str(b["hwnd"]),
+                    "--fps",
+                    "15",
+                    "--duration-ms",
+                    "145000",
+                    "-o",
+                    str(ROOT / "build.mp4"),
+                    "--json",
+                ],
+                stdout=(ROOT / "stagecut.log").open("w"),
+                stderr=(ROOT / "stagecut.err").open("w"),
+            )
+            time.sleep(1.15)
         start = clock()
         signal.signal(signal.SIGALRM, deadline)
         signal.alarm(30)
@@ -189,21 +221,7 @@ def assemble(b, inspect):
         raise
     finally:
         signal.alarm(0)
-        if rec:
-            time.sleep(1.4)
-            if rec.poll() is None:
-                rec.send_signal(signal.SIGINT)
-            report["recorded"] = (
-                rec.wait(timeout=35) == 0 and (ROOT / "build.mp4").stat().st_size > 0
-            )
-        for worker in [driver] if sensor is driver else [driver, sensor]:
-            if worker:
-                try:
-                    worker.close()
-                except Exception as exc:
-                    report["close_error"] = str(exc)[:220]
-        if not inspect:
-            (ROOT / "report.json").write_text(json.dumps(report, indent=2))
+        finalize(report, rec, driver, sensor, inspect)
     if not report["complete"] or not report["recorded"] or report.get("close_error"):
         raise RuntimeError("Incomplete trial")
     print(name, report["assembly_ms"], len(report["actions"]))

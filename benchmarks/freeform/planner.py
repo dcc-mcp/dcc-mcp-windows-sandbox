@@ -3,6 +3,7 @@ import hashlib
 import json
 import base64
 import secrets
+import re
 import socket
 import urllib.request
 import urllib.error
@@ -48,6 +49,14 @@ class LocalVision:
         self.secret=secrets.token_hex(24)
         self.log=log
         self.runtime=folder/"vk"/"llama-server.exe"
+        version = subprocess.run([self.runtime, "--version"], capture_output=True,
+                                 timeout=15, check=True, text=True)
+        match = re.search(r"(?m)^version:\s*([\w.+-]+)(?:\s+\(build (\d+), commit ([a-f0-9]+)\))?",
+                          version.stdout + "\n" + version.stderr)
+        if not match:
+            raise RuntimeError("Cannot identify local inference runtime")
+        self.version = match.group(0)
+        self.runtime_sha256 = sha(self.runtime)
         self.opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
         with socket.socket() as tmp:
             tmp.bind(("127.0.0.1",0))
@@ -88,7 +97,8 @@ class LocalVision:
             return json.load(r)
 
     def infer(self,ref,window,path,seed,history=""):
-        if sha(ref)!=REF:
+        reference = ref.read_bytes()
+        if hashlib.sha256(reference).hexdigest()!=REF:
             raise RuntimeError("Unexpected reference")
         prompt=INPUT
         if history:
@@ -99,21 +109,30 @@ class LocalVision:
             count="11,15"
         def image(data):
             return dict(type="image_url",image_url=dict(url="data:image/png;base64,"+base64.b64encode(data).decode()))
-        contents=[image(ref.read_bytes()),image(window),dict(type="text",text=prompt)]
+        contents=[image(reference),image(window),dict(type="text",text=prompt)]
         grammar='root ::= item ("\\n" item){'+count+'}\n'+GRAMMAR
         start=time.monotonic()
         visual_prompt="""First image = your only target. Second = current Blender screen. Plan the next changes visually.
 Analyze actual proportions and symmetry in 3D before giving the keys. Fit the entire object in a bounding box 8 units long along X, roughly 4 wide along Y. Front at x=-4, rear at x=4. Z up. Ground z=0. Origin is under the center. Use simple solid objects that touch their supports. For any bilateral features give actual mirrored pairs at negative Y and positive Y with matching X and Z. Check that all repeated objects have different centers. Use fractions. List each object, its world center and three half-extents. No code or scripts. Up to 300 words."""
         messages=[dict(role="user",content=[*contents[:2],dict(type="text",text=visual_prompt+("\nPrior moves:\n"+history if history else ""))])]
-        plan=self.request("/v1/chat/completions",dict(messages=messages,temperature=.45,seed=seed,max_tokens=360,cache_prompt=False))["choices"][0]["message"]["content"]
+        planning = dict(temperature=.45, seed=seed, max_tokens=360, cache_prompt=False)
+        generation = dict(temperature=.48, repeat_penalty=1.09, seed=seed, max_tokens=1450, cache_prompt=True)
+        plan=self.request("/v1/chat/completions", dict(messages=messages, **planning))["choices"][0]["message"]["content"]
         messages.extend([dict(role="assistant",content=plan),dict(role="user",content=prompt+
             "\nUse your own measurements above. Use separate positive and negative Y locations for opposite sides. Do not stack shapes at one location. Use decimals for fractional sizes. Each new object must have a distinct center or scale. Set each S value to HALF its size before rotating. G sets a position, not a scale.")])
-        reply=self.request("/v1/chat/completions",dict(messages=messages,
-            temperature=.48,repeat_penalty=1.09,seed=seed,grammar=grammar,max_tokens=1450,cache_prompt=True))
+        reply=self.request("/v1/chat/completions",dict(messages=messages, grammar=grammar, **generation))
         elapsed=round(time.monotonic()-start,3)
         item=reply["choices"][0]
         output=item["message"]["content"].strip()
-        receipt=dict(model=self.weights[0].name,seed=seed,reference=sha(ref),
+        _, model_hash, projector_hash = WEIGHTS[self.model]
+        receipt=dict(model=self.weights[0].name,seed=seed,reference=REF,
+            backend="llama.cpp", runtime=self.runtime.name, runtime_version=self.version,
+            runtime_sha256=self.runtime_sha256, model_sha256=model_hash,
+            projector=self.weights[1].name, projector_sha256=projector_hash,
+            planning=planning, generation=generation, device="Vulkan0", context=8192,
+            max_image_tokens=1024, threads=6, gpu_layers=99, parallel=1,
+            plan_sha256=hashlib.sha256(plan.encode()).hexdigest(),
+            response_sha256=hashlib.sha256(output.encode()).hexdigest(),
             screen=hashlib.sha256(window).hexdigest(),seconds=elapsed,load_seconds=self.load_seconds,
             prompt=prompt,visual_prompt=visual_prompt,plan=plan,grammar=grammar,response=output,reason=item["finish_reason"],usage=reply.get("usage"))
         path.write_text(json.dumps(receipt,indent=2))

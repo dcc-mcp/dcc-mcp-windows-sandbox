@@ -12,6 +12,8 @@ This local workload measures how desktop controllers use the same Blender compon
 
 The model chooses constrained parameters. It does not generate a new program for every engine or infer every click. The operations and reference-specific proportions are authored in advance. This tests integrated desktop control with shared tools. It cannot rank autonomous image-to-mesh quality, general image understanding, voice control or OSWorld performance.
 
+Use a fresh evidence directory when rechecking archived attempts. Verification binds the current video digest to both visual and reopen results. Older verdicts without these digests require a full verification before aggregation. A video-only check cannot certify a replacement file.
+
 ## Reproduce on the Windows host
 
 Use PowerShell 7, Python 3.12, local Git and gh, Podman, FFmpeg, vx, a reviewed local llama.cpp multimodal CLI and the [Blender image described here](../../docs/local-tests.md). The benchmark base can be built with [the previous image recipe](../blender/prepare.ps1). The native DCC-CUA, StageCut, Blender and all third-party packages stay local. Only the preparation phase fetches dependencies. Inspect source, hashes and licenses before use.
@@ -22,7 +24,7 @@ The benchmark used llama.cpp build 13594 on the CPU with 8 threads. Put both fil
 $base = (Get-Content target/wm.image -Raw).Trim().Replace('sha256:','')
 ./benchmarks/assembly/prepare.ps1 -Base $base -OpenSky target/bench/opensky -DiveMakeup target/bench/divemakeup
 $image = (Get-Content target/assembly-image/image.id -Raw).Trim()
-$ref = 'D:/Codex/deliveries/rover-1220/reference/rover.png'
+$ref = 'target/reference/rover.png'
 $plan = 'target/vision/plan.json'
 python -B benchmarks/assembly/plan.py $llamaExecutable target/vision $ref $plan
 python -B benchmarks/assembly/host.py prepare target/assembly/trial-01 dcc $image $ref $plan

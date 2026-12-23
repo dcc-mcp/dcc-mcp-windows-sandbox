@@ -46,7 +46,8 @@ def run(b, name, seconds):
         if last():
             break
         time.sleep(.02)
-    if last().get("tool") not in ("builtin.select_box","builtin.move") or last()["mode"] != "OBJECT":
+    initial = last()
+    if initial.get("tool") not in ("builtin.select_box","builtin.move") or initial["mode"] != "OBJECT":
         raise RuntimeError(f"Wrong initial state: {last()}")
     label = sys.argv[4] if len(sys.argv)>4 else name
     if not label.isalnum():
@@ -54,7 +55,7 @@ def run(b, name, seconds):
     path = ROOT / f"{label}.json"
     if path.exists():
         raise RuntimeError("Use a new trial identity")
-    report = dict(engine=name, scene=b["scene"], trial=b["trial"], planned=len(TRACE), steps=[])
+    report = dict(engine=name, initial_tool=initial["tool"], scene=b["scene"], trial=b["trial"], planned=len(TRACE), steps=[])
     recorder = subprocess.Popen(["stagecut","record","--window",str(b["hwnd"]),"--fps","15",
                                  "--duration-ms",str(seconds*1000),"-o",str(ROOT/f"{label}.mp4"),"--json"],
                                 stdout=(ROOT/f"{label}.record").open("w"))
@@ -69,7 +70,9 @@ def run(b, name, seconds):
         client = connect(name, b)
         client.start()
         report["connect_ms"] = round((time.monotonic_ns()-origin)/1e6, 3)
-        trace = TRACE if last()["tool"] == "builtin.select_box" else TRACE[1:]+TRACE[:1]
+        if last() != initial:
+            raise RuntimeError("Initial tool changed during startup")
+        trace = TRACE if initial["tool"] == "builtin.select_box" else TRACE[1:]+TRACE[:1]
         for index,(tool,y) in enumerate(trace):
             if recorder.poll() is not None:
                 raise RuntimeError("Recording ended before next action")
@@ -105,8 +108,18 @@ def run(b, name, seconds):
                 client.close()
             except Exception as exc:
                 report["cleanup_error"] = str(exc)[:300]
-        report["recorded"] = recorder.wait(timeout=seconds+10) == 0
-        path.write_text(json.dumps(report, indent=2))
+        report["recorded"] = False
+        try:
+            if recorder.poll() is not None:
+                raise RuntimeError("Recording ended before final confirmation")
+            report["recorded"] = recorder.wait(timeout=seconds+10) == 0
+        except Exception as exc:
+            report["record_error"] = str(exc)[:250]
+            if recorder.poll() is None:
+                recorder.kill()
+                recorder.wait(timeout=5)
+        finally:
+            path.write_text(json.dumps(report, indent=2))
     if report.get("error") or report.get("cleanup_error") or not report["recorded"]:
         raise SystemExit(report.get("error") or "Check the recording and cleanup receipt")
 

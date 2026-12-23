@@ -13,6 +13,26 @@ def stats(values):
             "p95":round(sorted(values)[math.ceil(.95*len(values))-1], 2)}
 
 
+def validate_trace(result, observed):
+    initial = result.get("initial_tool", "builtin.select_box")
+    expected = ["builtin.move", "builtin.rotate", "builtin.scale", "builtin.select_box"] * 3
+    if initial == "builtin.move":
+        expected = expected[1:] + expected[:1]
+    elif initial != "builtin.select_box":
+        raise ValueError("Unknown initial tool")
+    steps = result["steps"]
+    if [s["tool"] for s in steps] != expected[:len(steps)] or result["planned"] != len(expected):
+        raise ValueError("Not a canonical trace")
+    successes = [s for s in steps if s["ok"] is True]
+    n = len(successes)
+    if steps[:n] != successes or len(steps) > n + 1:
+        raise ValueError("Non-prefix success")
+    # A late event may corroborate the last attempt. Never promote it to a success.
+    if observed not in ([initial] + expected[:n], [initial] + expected[:len(steps)]):
+        raise ValueError("Mismatched Blender tool log")
+    return successes, expected
+
+
 def summarize(folder, name):
     result = json.loads((folder / (name + ".json")).read_text())
     binding = json.loads((folder / "binding.json").read_text())
@@ -22,15 +42,10 @@ def summarize(folder, name):
         raise ValueError("No continuous footage")
     events = [json.loads(row) for row in (folder/"events.jsonl").read_text().splitlines()]
     steps = result["steps"]
-    expected = ["builtin.move", "builtin.rotate", "builtin.scale", "builtin.select_box"] * 3
-    if [s["tool"] for s in steps] != expected[:len(steps)] or result["planned"] != len(expected):
-        raise ValueError("Not a canonical trace")
-    successes = [s for s in steps if s["ok"]]
-    if [e["tool"] for e in events] != ["builtin.select_box"] + expected[:len(successes)]:
-        raise ValueError("Mismatched Blender tool log")
+    successes, expected = validate_trace(result, [e["tool"] for e in events])
     warm = successes[1:]
     return {"engine":result["engine"], "attempted":len(steps), "verified":len(successes),
-            "unattempted":len(expected)-len(steps), "complete":len(successes)==len(expected),
+            "unattempted":len(expected)-len(steps), "complete":len(successes)==len(expected) and not (result.get("error") or result.get("cleanup_error")),
             "first_ms":result.get("first_ms"),
             "warm_ms":stats([s["loop_ms"] for s in warm]),
             "ack_ms":stats([s["ack_ms"] for s in warm]),

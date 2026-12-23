@@ -194,12 +194,12 @@ def winch():
     for y in (-.318,.318):
         drum("Drum flange",(-3.04,y,1.30),.151,.057,iron,'Y')
 
-def wheel(x):
+def wheel(x, smooth=False):
     section("03 | Running gear")
     for s in (-1,1):
         y = 1.31*s
         z = .68
-        drum("Tire", (x,y,z),.625,.495,tire,'Y',64,.048)
+        drum("Tire", (x,y,z),.68 if smooth else .625,.495,tire,'Y',64,.048)
 
 def treads(x):
     section("03 | Running gear")
@@ -356,7 +356,7 @@ def operations(options):
     for s in (-1,1):
         yield ("Left links" if s<0 else "Right links"),partial(links,s,positions)
     for i,x in enumerate(positions,1):
-        yield f"Tires {i}",partial(wheel,x)
+        yield f"Tires {i}",partial(wheel,x,options["treads"]=="smooth")
         if options["treads"]=="chevron":
             yield f"Tread {i}",partial(treads,x)
         yield f"Hubs {i}",partial(rims,x)

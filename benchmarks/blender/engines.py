@@ -69,15 +69,26 @@ class Engine:
     def close(self):
         try:
             if self.child.poll() is None:
-                self.stop()
+                # Both guest entrypoints install a raising SIGALRM handler.
+                signal.alarm(5)
+                try:
+                    self.stop()
+                finally:
+                    signal.alarm(0)
         finally:
-            self.child.stdin.close()
             try:
-                self.child.wait(timeout=4)
-            except subprocess.TimeoutExpired:
-                os.killpg(self.child.pid, signal.SIGKILL)
-                self.child.wait()
-            self.stderr.close()
+                try:
+                    self.child.stdin.close()
+                finally:
+                    try:
+                        self.child.wait(timeout=4)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(self.child.pid, signal.SIGKILL)
+                        self.child.wait(timeout=4)
+                        raise
+            finally:
+                self.child.stdout.close()
+                self.stderr.close()
 
 
 class Dcc(Engine):

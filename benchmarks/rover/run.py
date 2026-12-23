@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import subprocess
 import time
+import tempfile
 
 HOME = Path(__file__).resolve().parent
 FIXTURE = "a9465c62bea57471aed26d56be1cb44fb0a6ffab20b77525a42729dc0e4659d0"
@@ -16,7 +17,7 @@ def pod(*args, timeout=180):
     return subprocess.check_output(["podman", *map(str,args)], text=True, timeout=timeout).strip()
 
 
-def guest(image, source, destination, script, verify=False):
+def guest(image, source, destination, script, verify=False, *, settings=None):
     cid = pod("create","--pull=never","--network=none","--cap-drop=all",
               "--security-opt=no-new-privileges","--memory=4g","--cpus=6","--pids-limit=512",
               "--entrypoint",BLENDER,image,"-b","--factory-startup","--disable-autoexec",
@@ -27,6 +28,11 @@ def guest(image, source, destination, script, verify=False):
     try:
         pod("cp",source,f"{cid}:/tmp/rover.png")
         pod("cp",script,f"{cid}:/tmp/entry.py")
+        if verify and settings is not None:
+            with tempfile.TemporaryDirectory() as temp:
+                plan = Path(temp) / "expected.json"
+                plan.write_text(json.dumps(settings))
+                pod("cp",plan,f"{cid}:/tmp/expected.json")
         if verify:
             pod("cp",destination/"candidate.blend",f"{cid}:/tmp/candidate.blend")
         begin = time.monotonic()
@@ -54,10 +60,14 @@ def main():
     dst=args.output.resolve()
     dst.mkdir(parents=True,exist_ok=False)
     ref = args.reference.resolve()
-    build=guest(args.image,ref,dst,args.entry.resolve())
+    with tempfile.TemporaryDirectory() as temp:
+        staged = Path(temp) / "entry.py"
+        payload = args.entry.read_bytes()
+        staged.write_bytes(payload)
+        build=guest(args.image,ref,dst,staged)
     reopen=guest(args.image,ref,dst,HOME/"audit.py",True)
     audit=json.loads((dst/"audit.json").read_text())
-    report=dict(reference=FIXTURE,entry=hashlib.sha256(args.entry.read_bytes()).hexdigest(),
+    report=dict(reference=FIXTURE,entry=hashlib.sha256(payload).hexdigest(),
                 image=args.image,build_seconds=build,reopen_and_render_seconds=reopen,**audit)
     (dst/"result.json").write_text(json.dumps(report,indent=2))
     print(json.dumps(report))

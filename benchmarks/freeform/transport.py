@@ -36,7 +36,9 @@ class OneShot:
     def snap(self):
         self.invoke("snapshot","--pixels-only","--output","/tmp/result/oneshot.png")
 
-    def send(self,keys,delay=32,settle=210):
+    def send(self,keys,delay=32,settle=0):
+        if settle:
+            raise ValueError("One-shot act cannot request a post-snapshot delay")
         action=dict(action="key_sequence",keys=keys,delay_ms=delay,input_kind="raw_input",
                     intent="Exercise Blender's native primitive menu",delivery_mode="foreground")
         self.invoke("act","--observation-width","1440","--observation-height","881",
@@ -47,7 +49,7 @@ class OneShot:
 
 
 def benchmark(folder,mode):
-    report={"mode":mode,"reads_ms":[],"actions_ms":[]}
+    report={"mode":mode,"reads_ms":[],"actions_ms":[], "requested_settle_ms":0, "effect_wait_ms":550}
     path=folder/"timing.json"
     path.touch(exist_ok=False)
     c=None
@@ -73,9 +75,9 @@ def benchmark(folder,mode):
         rec=True
         for index,keys in enumerate([search("cube"),["S","X","2","ENTER"],["G","Z","1","ENTER"]]):
             tick=time.monotonic()
-            c.send(keys,delay=32,settle=210)
+            c.send(keys,delay=32,settle=report["requested_settle_ms"])
             report["actions_ms"].append(ms(tick))
-            time.sleep(.55)
+            time.sleep(report["effect_wait_ms"]/1000)
             data=c.snap()
             if data:
                 (folder/f"effect-{index}.png").write_bytes(data)
@@ -83,14 +85,24 @@ def benchmark(folder,mode):
     except Exception as exc:
         report["error"]=str(exc)[:520]
     finally:
-        if c:
+        try:
+            if rec:
+                c.finish_record("transport")
+        except Exception as exc:
+            report["record_error"]=str(exc)[:250]
+            report["finished"]=False
+        finally:
             try:
-                if rec:
-                    c.finish_record("transport")
+                if c:
+                    c.close()
+            except Exception as exc:
+                report["cleanup_error"]=str(exc)[:250]
+                report["finished"]=False
             finally:
-                c.close()
-        path.write_text(json.dumps(report,indent=2))
+                report.setdefault("finished",False)
+                path.write_text(json.dumps(report,indent=2))
         print(report,flush=True)
+    return report["finished"]
 
 
 if __name__=="__main__":
@@ -98,4 +110,5 @@ if __name__=="__main__":
     p.add_argument("folder",type=Path)
     p.add_argument("mode",choices=("cli","mcp","dcc"))
     a=p.parse_args()
-    benchmark(a.folder,a.mode)
+    if not benchmark(a.folder,a.mode):
+        raise SystemExit(1)

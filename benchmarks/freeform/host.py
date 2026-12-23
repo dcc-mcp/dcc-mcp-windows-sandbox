@@ -10,7 +10,10 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent/"blender"))
-from lab import pod,inspect_target
+try:
+    from lab import pod,inspect_target
+finally:
+    sys.path.pop(0)
 from planner import sha
 
 def target(cid):

@@ -13,7 +13,10 @@ import time
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "blender"))
-from lab import inspect_target, pod, target
+try:
+    from lab import inspect_target, pod, target
+finally:
+    sys.path.pop(0)
 from plan import validate, sha, PIN
 
 ENGINES = ("dcc", "dcc-fixed", "dcc-roi", "desk", "valen", "think", "opensky", "makeup")
@@ -28,12 +31,15 @@ def upload(cid, items):
                 dst.write_bytes(path.read_text(encoding="utf-8-sig").encode())
             else:
                 shutil.copyfile(path, dst)
+        hashes = {name: sha(Path(directory) / name) for _, name in items}
         pod("cp", directory + "/.", cid + ":/tmp/")
+        return hashes
 
 
 def prepare(folder, engine, image, reference, plan):
     image = image.removeprefix("sha256:")
-    spec = json.loads(plan.read_text())
+    payload = plan.read_bytes()
+    spec = json.loads(payload)
     validate(spec["settings"])
     if (
         engine not in ENGINES
@@ -46,7 +52,7 @@ def prepare(folder, engine, image, reference, plan):
     folder.mkdir(parents=True, exist_ok=False)
     token = secrets.token_hex(16)
     (folder / "run.id").write_text(token)
-    shutil.copyfile(plan, folder / "plan.json")
+    (folder / "plan.json").write_bytes(payload)
     started = time.monotonic()
     cid = pod(
         "create",
@@ -79,12 +85,14 @@ def prepare(folder, engine, image, reference, plan):
         items = [
             (folder / "run.id", "run.id"),
             (reference, "rover.png"),
-            (plan, "plan.json"),
+            (folder / "plan.json", "plan.json"),
             (HERE.parent / "rover" / "candidate.py", "candidate.py"),
             (HERE.parent / "rover" / "audit.py", "audit.py"),
         ]
         items.extend((HERE / f, f) for f in ("panel.py", "guest.sh", "plan.py"))
-        upload(cid, items)
+        staged = upload(cid, items)
+        if staged["rover.png"] != REFERENCE:
+            raise ValueError("Reference changed during staging")
         ready = time.monotonic()
         pod("start", cid)
         elapsed = pod(
@@ -105,9 +113,9 @@ def prepare(folder, engine, image, reference, plan):
             image=image,
             engine=engine,
             source=REFERENCE,
-            plan_hash=sha(plan),
-            builder_hash=sha(items[3][0]),
-            panel_hash=sha(HERE / "panel.py"),
+            plan_hash=staged["plan.json"],
+            builder_hash=staged["candidate.py"],
+            panel_hash=staged["panel.py"],
             **win,
             stage_count=event["operator_count"],
             host_prepare_ms=round((ready - started) * 1000),
