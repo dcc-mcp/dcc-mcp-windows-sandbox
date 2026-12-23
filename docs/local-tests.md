@@ -13,6 +13,8 @@ Use the [Windows quick start](../README.md#local-acceptance) first. `test-local.
 
 The runner expects a trusted host and exclusive access to its run directories. A random generation ID prevents mixing up runs. Guest receipts are self-reports from the reviewed fixture and provide no attestation against a compromised guest. The accepted completion proof includes the expected non-empty artifact. The CLI reports the exact ID if cleanup fails after ownership is established. No recovery operation should close a different guest.
 
+The 60-second start budget is followed by a 15-second grace period for the exact CLI receipt after the deadline. A late ID triggers cleanup without running a probe. The CLI sends the owned ID to local stderr before the batch starts. Keep stderr private. On 'late_start_cleanup_unconfirmed', retry 'sandbox_close' in the same MCP session or inspect the exact ID locally. On 'start_outcome_unknown', inspect Windows Sandbox locally before launching again. A list entry alone cannot establish ownership. If the CLI never returns a valid ID, automatic cleanup is unavailable.
+
 ## Start a preinstalled Podman desktop
 
 Use a trusted, local Linux amd64 image. The launcher expects an unprivileged user, Bash, Xvfb, xauth, mcookie, dwm, software OpenGL, Blender at `/opt/blender-5.1.1-linux-x64/blender`, and `dccmcp`, `dcc-cua` and `stagecut` on PATH. The tested stack used DCC-CUA 1.32.0 and StageCut 0.11.0. The image is supplied locally and is not part of the Windows package. No images are pulled. No cloud credentials or cloud resources are involved.

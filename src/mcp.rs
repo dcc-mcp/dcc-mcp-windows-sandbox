@@ -1,13 +1,13 @@
 use super::{
     Prepared, Preset, QUERY_FEATURE, edition_supported, is_indirect, powershell, system32,
-    wsb_alias,
+    wsb_alias, wsb_command,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, BufRead, Read, Write},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -180,7 +180,14 @@ pub fn smoke(run: Prepared) -> super::Result<()> {
         preset: Some(run),
         ..Service::default()
     };
-    service.start(true)?;
+    if let Err(error) = service.start(true) {
+        if let Some(id) = service.owned.as_deref() {
+            return Err(format!("{error}. Check the owned sandbox ID {id}."));
+        }
+        return Err(error.into());
+    }
+    // Keep recovery information local to the operator, outside JSON evidence.
+    eprintln!("Owned sandbox ID {}", service.owned.as_deref().unwrap());
     let result = service.batch();
     let cleanup = service.close();
     println!(
@@ -273,6 +280,7 @@ impl Service {
 
     fn status(&self) -> ToolResult {
         let state = match self.owned.as_deref() {
+            None if self.run_id.is_some() => "start_outcome_unknown",
             None => "no_owned_session",
             Some(id) if active_id(id)? => "owned_session_running",
             Some(_) => "owned_session_not_running",
@@ -315,16 +323,18 @@ impl Service {
             return Err("output_must_be_empty");
         }
         self.run_id = Some(run.bind().map_err(|_| "run_binding_failed")?);
-        let output = invoke_wsb(&["--raw", "start", "--config", &xml])?;
-        let id = output
-            .get("Id")
-            .and_then(Value::as_str)
-            .filter(|v| valid_id(v))
-            .ok_or("start_receipt_invalid")?;
-        self.owned = Some(id.to_owned());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        // Let the creating CLI finish a late handoff. Only its own complete
+        // receipt can identify a guest, even when a single guest is listed.
+        let receipt = wsb_with_timeout(
+            &["--raw", "start", "--config", &xml],
+            Duration::from_secs(75),
+        );
+        let interactive = self.connect_guest;
+        let id = self.accept_start(receipt, Instant::now() >= deadline, invoke_wsb)?;
         // Start allocates a guest but does not establish the interactive login
         // required by LogonCommand. The operator must opt in to its visible RDP client.
-        let interactive_connect = if !self.connect_guest {
+        let interactive_connect = if !interactive {
             "not_requested"
         } else if connect_guest(id) {
             "requested"
@@ -334,6 +344,32 @@ impl Service {
         // Preserve the exact owned ID on connect failure so the owner can close it.
         Ok(json!({"state":"start_accepted","guest_ready":false,
             "interactive_connect":interactive_connect}))
+    }
+
+    fn accept_start(
+        &mut self,
+        receipt: ToolResult,
+        late: bool,
+        invoke: impl FnMut(&[&str]) -> ToolResult,
+    ) -> std::result::Result<&str, &'static str> {
+        let output = match receipt {
+            Ok(value) => value,
+            Err("wsb_cli_missing") => return Err("wsb_cli_missing"),
+            Err(_) => return Err("start_outcome_unknown"),
+        };
+        let id = output
+            .get("Id")
+            .and_then(Value::as_str)
+            .filter(|v| valid_id(v))
+            .ok_or("start_outcome_unknown")?;
+        self.owned = Some(id.to_owned());
+        if late {
+            close_owned(id, invoke).map_err(|_| "late_start_cleanup_unconfirmed")?;
+            self.owned = None;
+            self.run_id = None;
+            return Err("late_start_cleaned_up");
+        }
+        Ok(self.owned.as_deref().unwrap())
     }
 
     fn close(&mut self) -> ToolResult {
@@ -456,7 +492,7 @@ fn connect_guest(id: &str) -> bool {
     // The RDP client can outlive wsb.exe and retain inherited output pipes.
     // Wait for the launcher status only; don't collect its descendants' output.
     wsb_alias().is_some_and(|cli| {
-        let Ok(mut child) = Command::new(cli)
+        let Ok(mut child) = wsb_command(&cli)
             .args(["--raw", "connect", "--id", id])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -475,7 +511,7 @@ fn invoke_wsb(args: &[&str]) -> std::result::Result<Value, &'static str> {
 
 fn wsb_with_timeout(args: &[&str], timeout: Duration) -> ToolResult {
     let cli = wsb_alias().ok_or("wsb_cli_missing")?;
-    let mut child = Command::new(cli)
+    let mut child = wsb_command(&cli)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -580,6 +616,46 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn late_start_reclaims_only_the_receipted_guest() {
+        let id = "00000000-0000-0000-0000-000000000001";
+        let other = "00000000-0000-0000-0000-000000000002";
+        let mut service = Service::default();
+        let mut stopped = false;
+        let result = service.accept_start(Ok(json!({"Id":id})), true, |args| {
+            if args[1] == "stop" {
+                assert_eq!(args, ["--raw", "stop", "--id", id]);
+                stopped = true;
+                return Ok(Value::Null);
+            }
+            let ids = if stopped {
+                vec![other]
+            } else {
+                vec![id, other]
+            };
+            Ok(json!({"WindowsSandboxEnvironments":ids}))
+        });
+        assert_eq!(result, Err("late_start_cleaned_up"));
+        assert!(stopped && service.owned.is_none());
+        let result = service.accept_start(Ok(json!({"Id":id})), true, |_| Err("wsb_timeout"));
+        assert_eq!(result, Err("late_start_cleanup_unconfirmed"));
+        assert_eq!(service.owned.as_deref(), Some(id));
+    }
+
+    #[test]
+    fn unknown_start_never_adopts_a_listed_guest() {
+        for receipt in [Err("wsb_timeout"), Ok(json!({"Id":"bad"})), Ok(Value::Null)] {
+            let mut service = Service {
+                run_id: Some("test".into()),
+                ..Service::default()
+            };
+            let result = service.accept_start(receipt, true, |_| panic!("no ownership"));
+            assert_eq!(result, Err("start_outcome_unknown"));
+            assert_eq!(service.status().unwrap()["state"], "start_outcome_unknown");
+            assert_eq!(service.close(), Err("no_owned_session"));
+        }
+    }
+
+    #[test]
     fn cleanup_never_adopts_a_foreign_guest_or_assumes_stop_succeeded() {
         let owned = "00000000-0000-0000-0000-000000000001";
         let foreign = "00000000-0000-0000-0000-000000000002";
@@ -607,15 +683,16 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn expired_deadline_reaps_only_the_spawned_cli_process() {
-        let mut child = Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe").unwrap())
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Sleep -Seconds 30",
-            ])
-            .spawn()
-            .unwrap();
+        let mut child =
+            std::process::Command::new(system32(r"WindowsPowerShell\v1.0\powershell.exe").unwrap())
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Start-Sleep -Seconds 30",
+                ])
+                .spawn()
+                .unwrap();
         assert_eq!(
             wait_for_child(&mut child, Instant::now()),
             Err("wsb_timeout")

@@ -54,6 +54,7 @@ if ($WindowsRun) {
 }
 $container = Invoke-LocalPodman create --pull=never --network=none --cap-drop=all --security-opt=no-new-privileges --shm-size=512m --memory=5g --pids-limit=1024 -e DISPLAY=:91 -e LIBGL_ALWAYS_SOFTWARE=1 -e XAUTHORITY=/tmp/blender.Xauthority -e XDG_RUNTIME_DIR=/tmp/blender-runtime -e DCC_BUDDY_DISABLE=1 -e DCC_CUA_NO_UPDATE_CHECK=1 -e DCC_MCP_DISABLE_UPDATE_CHECK=1 --entrypoint /bin/bash $ImageId -c $startup.Replace("$([char]13)",'')
 if ($container -cnotmatch '^[0-9a-f]{64}$') { throw 'No exact container ID returned.' }
+$handedOff = $false
 try {
     if ($WindowsRun) {
         Invoke-LocalPodman cp $scene.FullName "${container}:/tmp/sandbox-cube.blend" | Out-Null
@@ -71,14 +72,15 @@ try {
                 if ($matchesWindow.Count -eq 1) {
                     $ping = Invoke-LocalPodman exec $container dccmcp cua -- ping | ConvertFrom-Json
                     if ($ping.type -ne 'pong') { throw 'DCC-CUA host unavailable.' }
-                    return [pscustomobject]@{ container=$container; image=$ImageId; provider='dcc-cua'; runtime=$ping.host_version; pid=$window.pid; hwnd=$window.window_id; platform='linux-x11'; stagecut_window=$true; input_authorized=$false }
+                    $binding = [pscustomobject]@{ container=$container; image=$ImageId; provider='dcc-cua'; runtime=$ping.host_version; pid=$window.pid; hwnd=$window.window_id; platform='linux-x11'; stagecut_window=$true; input_authorized=$false }
+                    $handedOff = $true
+                    return $binding
                 }
             }
         }
         Start-Sleep -Milliseconds 500
     } while ([DateTime]::UtcNow -lt $deadline)
     throw 'Timed out waiting for exactly one matching DCC-CUA and StageCut Blender window.'
-} catch {
-    Invoke-LocalPodman rm -f $container | Out-Null
-    throw
+} finally {
+    if (!$handedOff) { Invoke-LocalPodman rm -f $container | Out-Null }
 }
