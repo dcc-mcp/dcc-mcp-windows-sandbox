@@ -30,6 +30,21 @@ const MAX_INSTANCE_LEN: usize = 64;
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const DEFAULT_POLL_TIMEOUT: Duration = Duration::from_secs(300);
 const MCP_IO_TIMEOUT: Duration = Duration::from_secs(90);
+// Exceeds src/mcp.rs worst-case inner budgets:
+// - sandbox_start: list (60s) + start (75s) + either connect_guest (60s) or
+//   late close_owned (list 60s + stop 60s + list 60s = 180s) = 315s, plus margin.
+// - sandbox_close: close_owned (list 60s + stop 60s + list 60s = 180s), plus margin.
+const MCP_START_TIMEOUT: Duration = Duration::from_secs(345);
+const MCP_CLOSE_TIMEOUT: Duration = Duration::from_secs(210);
+const PROOF_LIMIT: u64 = 16 * 1024;
+
+fn mcp_timeout_for_tool(name: &str) -> Duration {
+    match name {
+        "sandbox_start" => MCP_START_TIMEOUT,
+        "sandbox_close" => MCP_CLOSE_TIMEOUT,
+        _ => MCP_IO_TIMEOUT,
+    }
+}
 
 /// Validate a sandbox instance identifier used in `execution_node:sandbox:<instance>`.
 pub fn valid_instance_id(instance: &str) -> bool {
@@ -425,7 +440,7 @@ impl McpTransport for SubprocessMcpTransport {
                 "arguments": arguments,
             }
         }))?;
-        let reply = self.read_reply(MCP_IO_TIMEOUT)?;
+        let reply = self.read_reply(mcp_timeout_for_tool(name))?;
         if reply.get("error").is_some() {
             return Err("mcp_rpc_error".to_owned());
         }
@@ -548,10 +563,18 @@ impl ArtifactForwarder for DirArtifactForwarder {
         let src_proof = self.preset_output_dir.join("blender-proof.json");
         let proof_meta =
             fs::symlink_metadata(&src_proof).map_err(|_| "receipt_proof_invalid".to_owned())?;
-        if !proof_meta.is_file() || is_indirect(&proof_meta) || proof_meta.len() > 16 * 1024 {
+        if !proof_meta.is_file() || is_indirect(&proof_meta) || proof_meta.len() > PROOF_LIMIT {
             return Err("receipt_proof_invalid".to_owned());
         }
-        let proof_bytes = fs::read(&src_proof).map_err(|_| "receipt_proof_invalid".to_owned())?;
+        let mut proof_bytes = Vec::new();
+        File::open(&src_proof)
+            .map_err(|_| "receipt_proof_invalid".to_owned())?
+            .take(PROOF_LIMIT + 1)
+            .read_to_end(&mut proof_bytes)
+            .map_err(|_| "receipt_proof_invalid".to_owned())?;
+        if proof_bytes.len() as u64 > PROOF_LIMIT {
+            return Err("receipt_proof_invalid".to_owned());
+        }
         let proof_bytes = proof_bytes
             .strip_prefix(&[0xef, 0xbb, 0xbf])
             .unwrap_or(&proof_bytes);
@@ -730,10 +753,16 @@ impl<'a, T: McpTransport, F: ArtifactForwarder> NodeAdapter<'a, T, F> {
                 "Request does not pin this exact sandbox execution target; no local fallback",
             ));
         }
-        if req.workspace.is_some() || req.mcp_endpoint.is_some() {
+        let has_non_empty =
+            |opt: &Option<String>| opt.as_deref().is_some_and(|s| !s.trim().is_empty());
+        if req.workspace.is_some()
+            || req.mcp_endpoint.is_some()
+            || has_non_empty(&req.runtime_version)
+            || has_non_empty(&req.dcc_instance_id)
+        {
             return Err((
                 "unsupported_node_contract",
-                "Offline sandbox fixture adapter does not bind remote workspace or mcp_endpoint",
+                "Offline sandbox fixture adapter does not bind runtime_version, workspace, dcc_instance_id, or mcp_endpoint",
             ));
         }
         if let Some(tool) = req.tool.as_deref().filter(|s| !s.trim().is_empty())
@@ -959,122 +988,132 @@ impl<'a, T: McpTransport, F: ArtifactForwarder> NodeAdapter<'a, T, F> {
             push_state(&mut state_history, LifecycleState::Connected);
         }
 
-        // 4. Poll sandbox_read_receipt with a bounded deadline.
-        let deadline = Instant::now() + self.cfg.poll_timeout;
+        // 4. Short-circuit connect failure, otherwise poll sandbox_read_receipt.
         let mut current_state;
         let guest_ready;
         let guest_completed;
-        let mut last_receipt: Option<Value>;
+        let mut last_receipt: Option<Value> = None;
         let mut outcome_error: Option<String> = None;
         let cmd_state;
         let term_reason: Option<TerminationReason>;
 
-        loop {
-            match self.mcp.call_tool("sandbox_read_receipt", json!({})) {
-                Ok(receipt) => {
-                    if let (Some(expected_id), Some(actual_id)) = (
-                        sandbox_id.as_deref(),
-                        receipt.get("sandbox_id").and_then(Value::as_str),
-                    ) && !expected_id.eq_ignore_ascii_case(actual_id)
-                    {
-                        current_state = LifecycleState::Failed;
-                        guest_ready = false;
-                        guest_completed = false;
-                        cmd_state = CommandState::Unknown;
-                        term_reason = Some(TerminationReason::Unknown);
-                        outcome_error = Some("receipt_run_mismatch".to_owned());
-                        last_receipt = Some(receipt);
-                        push_state(&mut state_history, LifecycleState::Failed);
-                        break;
-                    }
-                    let state_str = receipt.get("state").and_then(Value::as_str);
-                    let guest_state = receipt.get("guest_state").and_then(Value::as_str);
-                    let handshake = receipt
-                        .get("guest_handshake")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+        if interactive_connect == "failed" {
+            current_state = LifecycleState::Failed;
+            guest_ready = false;
+            guest_completed = false;
+            outcome_error = Some("interactive_connect_failed".to_owned());
+            cmd_state = CommandState::LaunchFailed;
+            term_reason = Some(TerminationReason::LaunchError);
+            push_state(&mut state_history, LifecycleState::Failed);
+        } else {
+            let deadline = Instant::now() + self.cfg.poll_timeout;
+            loop {
+                match self.mcp.call_tool("sandbox_read_receipt", json!({})) {
+                    Ok(receipt) => {
+                        if let (Some(expected_id), Some(actual_id)) = (
+                            sandbox_id.as_deref(),
+                            receipt.get("sandbox_id").and_then(Value::as_str),
+                        ) && !expected_id.eq_ignore_ascii_case(actual_id)
+                        {
+                            current_state = LifecycleState::Failed;
+                            guest_ready = false;
+                            guest_completed = false;
+                            cmd_state = CommandState::Unknown;
+                            term_reason = Some(TerminationReason::Unknown);
+                            outcome_error = Some("receipt_run_mismatch".to_owned());
+                            last_receipt = Some(receipt);
+                            push_state(&mut state_history, LifecycleState::Failed);
+                            break;
+                        }
+                        let state_str = receipt.get("state").and_then(Value::as_str);
+                        let guest_state = receipt.get("guest_state").and_then(Value::as_str);
+                        let handshake = receipt
+                            .get("guest_handshake")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
 
-                    if state_str == Some("receipt_pending") {
-                        last_receipt = Some(receipt);
-                    } else {
-                        last_receipt = Some(receipt.clone());
-                        match guest_state {
-                            Some("ready") if handshake => {
-                                push_state(&mut state_history, LifecycleState::GuestReady);
-                            }
-                            Some("running") => {
-                                push_state(&mut state_history, LifecycleState::Executing);
-                            }
-                            Some("completed") if receipt["passed"] == true => {
-                                if receipt.get("scene_saved") == Some(&json!(false))
-                                    || receipt.get("scene_reopened") == Some(&json!(false))
-                                    || receipt.get("geometry_verified") == Some(&json!(false))
-                                {
+                        if state_str == Some("receipt_pending") {
+                            last_receipt = Some(receipt);
+                        } else {
+                            last_receipt = Some(receipt.clone());
+                            match guest_state {
+                                Some("ready") if handshake => {
+                                    push_state(&mut state_history, LifecycleState::GuestReady);
+                                }
+                                Some("running") => {
+                                    push_state(&mut state_history, LifecycleState::Executing);
+                                }
+                                Some("completed") if receipt["passed"] == true => {
+                                    if receipt.get("scene_saved") == Some(&json!(false))
+                                        || receipt.get("scene_reopened") == Some(&json!(false))
+                                        || receipt.get("geometry_verified") == Some(&json!(false))
+                                    {
+                                        current_state = LifecycleState::Failed;
+                                        guest_ready = false;
+                                        guest_completed = false;
+                                        cmd_state = CommandState::Unknown;
+                                        term_reason = Some(TerminationReason::Unknown);
+                                        outcome_error = Some("receipt_proof_invalid".to_owned());
+                                        push_state(&mut state_history, LifecycleState::Failed);
+                                        break;
+                                    }
+                                    current_state = LifecycleState::ResultVerified;
+                                    guest_ready = false;
+                                    guest_completed = true;
+                                    cmd_state = CommandState::Exited;
+                                    term_reason = Some(TerminationReason::Exit);
+                                    push_state(&mut state_history, LifecycleState::ResultVerified);
+                                    break;
+                                }
+                                Some("failed") => {
+                                    current_state = LifecycleState::Failed;
+                                    guest_ready = false;
+                                    guest_completed = false;
+                                    cmd_state = CommandState::Exited;
+                                    term_reason = Some(TerminationReason::Exit);
+                                    outcome_error = Some("guest_failed".to_owned());
+                                    push_state(&mut state_history, LifecycleState::Failed);
+                                    break;
+                                }
+                                _ => {
                                     current_state = LifecycleState::Failed;
                                     guest_ready = false;
                                     guest_completed = false;
                                     cmd_state = CommandState::Unknown;
                                     term_reason = Some(TerminationReason::Unknown);
-                                    outcome_error = Some("receipt_proof_invalid".to_owned());
+                                    outcome_error = Some("receipt_state_invalid".to_owned());
                                     push_state(&mut state_history, LifecycleState::Failed);
                                     break;
                                 }
-                                current_state = LifecycleState::ResultVerified;
-                                guest_ready = false;
-                                guest_completed = true;
-                                cmd_state = CommandState::Exited;
-                                term_reason = Some(TerminationReason::Exit);
-                                push_state(&mut state_history, LifecycleState::ResultVerified);
-                                break;
-                            }
-                            Some("failed") => {
-                                current_state = LifecycleState::Failed;
-                                guest_ready = false;
-                                guest_completed = false;
-                                cmd_state = CommandState::Exited;
-                                term_reason = Some(TerminationReason::Exit);
-                                outcome_error = Some("guest_failed".to_owned());
-                                push_state(&mut state_history, LifecycleState::Failed);
-                                break;
-                            }
-                            _ => {
-                                current_state = LifecycleState::Failed;
-                                guest_ready = false;
-                                guest_completed = false;
-                                cmd_state = CommandState::Unknown;
-                                term_reason = Some(TerminationReason::Unknown);
-                                outcome_error = Some("receipt_state_invalid".to_owned());
-                                push_state(&mut state_history, LifecycleState::Failed);
-                                break;
                             }
                         }
                     }
+                    Err(code) => {
+                        current_state = LifecycleState::Failed;
+                        guest_ready = false;
+                        guest_completed = false;
+                        cmd_state = CommandState::Unknown;
+                        term_reason = Some(TerminationReason::Unknown);
+                        outcome_error = Some(code);
+                        last_receipt = None;
+                        push_state(&mut state_history, LifecycleState::Failed);
+                        break;
+                    }
                 }
-                Err(code) => {
+
+                if Instant::now() >= deadline {
                     current_state = LifecycleState::Failed;
                     guest_ready = false;
                     guest_completed = false;
-                    cmd_state = CommandState::Unknown;
-                    term_reason = Some(TerminationReason::Unknown);
-                    outcome_error = Some(code);
-                    last_receipt = None;
+                    cmd_state = CommandState::TimedOut;
+                    term_reason = Some(TerminationReason::Timeout);
+                    outcome_error = Some("receipt_pending".to_owned());
                     push_state(&mut state_history, LifecycleState::Failed);
                     break;
                 }
-            }
-
-            if Instant::now() >= deadline {
-                current_state = LifecycleState::Failed;
-                guest_ready = false;
-                guest_completed = false;
-                cmd_state = CommandState::TimedOut;
-                term_reason = Some(TerminationReason::Timeout);
-                outcome_error = Some("receipt_pending".to_owned());
-                push_state(&mut state_history, LifecycleState::Failed);
-                break;
-            }
-            if !self.cfg.poll_interval.is_zero() {
-                thread::sleep(self.cfg.poll_interval);
+                if !self.cfg.poll_interval.is_zero() {
+                    thread::sleep(self.cfg.poll_interval);
+                }
             }
         }
 
@@ -1392,6 +1431,25 @@ fn handle_http_connection(
     handoff_dir: &Path,
     connect_guest: bool,
 ) {
+    handle_http_connection_with(
+        stream,
+        cfg,
+        || SubprocessMcpTransport::spawn_blender(preset_dir, connect_guest),
+        || DirArtifactForwarder::new(preset_dir, handoff_dir),
+    );
+}
+
+fn handle_http_connection_with<T, F, MKM, MKF>(
+    stream: &mut TcpStream,
+    cfg: &NodeAdapterConfig,
+    mut make_mcp: MKM,
+    mut make_forwarder: MKF,
+) where
+    T: McpTransport,
+    F: ArtifactForwarder,
+    MKM: FnMut() -> Result<T>,
+    MKF: FnMut() -> Result<F>,
+{
     let (method, path, body) = match read_http_request(stream) {
         Ok(req) => req,
         Err((code, msg)) => {
@@ -1401,8 +1459,7 @@ fn handle_http_connection(
     };
     match (method.as_str(), path.as_str()) {
         ("GET", MESH_CAPABILITIES_PATH) => {
-            let Ok(mut mcp) = SubprocessMcpTransport::spawn_blender(preset_dir, connect_guest)
-            else {
+            let Ok(mut mcp) = make_mcp() else {
                 write_http_json(
                     stream,
                     503,
@@ -1416,7 +1473,7 @@ fn handle_http_connection(
                 );
                 return;
             };
-            let Ok(mut forwarder) = DirArtifactForwarder::new(preset_dir, handoff_dir) else {
+            let Ok(mut forwarder) = make_forwarder() else {
                 write_http_json(
                     stream,
                     503,
@@ -1448,41 +1505,35 @@ fn handle_http_connection(
                 );
                 return;
             };
-            let mut mcp = match SubprocessMcpTransport::spawn_blender(preset_dir, connect_guest) {
-                Ok(m) => m,
-                Err(err) => {
-                    write_http_json(
-                        stream,
-                        503,
-                        &json!({
-                            "ok": false,
-                            "status": "execution_node_unavailable",
-                            "execution_node": execution_node_id(&cfg.instance),
-                            "desktop_capability": "unavailable",
-                            "local_fallback": false,
-                            "error": err,
-                        }),
-                    );
-                    return;
-                }
+            let Ok(mut mcp) = make_mcp() else {
+                write_http_json(
+                    stream,
+                    503,
+                    &json!({
+                        "ok": false,
+                        "status": "execution_node_unavailable",
+                        "execution_node": execution_node_id(&cfg.instance),
+                        "desktop_capability": "unavailable",
+                        "local_fallback": false,
+                        "error": "mcp_unavailable",
+                    }),
+                );
+                return;
             };
-            let mut forwarder = match DirArtifactForwarder::new(preset_dir, handoff_dir) {
-                Ok(f) => f,
-                Err(err) => {
-                    write_http_json(
-                        stream,
-                        503,
-                        &json!({
-                            "ok": false,
-                            "status": "artifact_forward_failed",
-                            "execution_node": execution_node_id(&cfg.instance),
-                            "desktop_capability": "unavailable",
-                            "local_fallback": false,
-                            "error": err,
-                        }),
-                    );
-                    return;
-                }
+            let Ok(mut forwarder) = make_forwarder() else {
+                write_http_json(
+                    stream,
+                    503,
+                    &json!({
+                        "ok": false,
+                        "status": "artifact_forward_failed",
+                        "execution_node": execution_node_id(&cfg.instance),
+                        "desktop_capability": "unavailable",
+                        "local_fallback": false,
+                        "error": "artifact_handoff_unavailable",
+                    }),
+                );
+                return;
             };
             let res = NodeAdapter::new(cfg, &mut mcp, &mut forwarder).execute(&req);
             let status_code = http_status_for_result(&res);
@@ -1738,6 +1789,8 @@ mod tests {
             |r| r.execution_node = Some("sandbox:other".into()),
             |r| r.execution_node = None,
             |r| r.expected_instance_id = Some("stale".into()),
+            |r| r.runtime_version = Some("5.1.1".into()),
+            |r| r.dcc_instance_id = Some("blender-live-1".into()),
             |r| r.workspace = Some("/remote/ws".into()),
             |r| r.mcp_endpoint = Some("http://127.0.0.1:9".into()),
             |r| r.tool = Some("powershell".into()),
@@ -2218,5 +2271,377 @@ mod tests {
         assert_eq!(cleanup["host_cleanup_completed"], true);
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn mcp_timeout_budget_exceeds_inner_start_and_close_deadlines() {
+        // sandbox_start worst case: list (60s) + start (75s) + late close_owned (180s) = 315s.
+        assert!(mcp_timeout_for_tool("sandbox_start") > Duration::from_secs(315));
+        // sandbox_close worst case: list (60s) + stop (60s) + list (60s) = 180s.
+        assert!(mcp_timeout_for_tool("sandbox_close") > Duration::from_secs(180));
+        // sandbox_status worst case: list (60s).
+        assert!(mcp_timeout_for_tool("sandbox_status") > Duration::from_secs(60));
+        assert_eq!(mcp_timeout_for_tool("sandbox_doctor"), MCP_IO_TIMEOUT);
+    }
+
+    #[test]
+    fn rejects_runtime_version_and_dcc_instance_id_with_unsupported_node_contract() {
+        let cfg = NodeAdapterConfig::new("win-01").unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut mcp = ScriptedMcp {
+            responses: VecDeque::new(),
+            events: events.clone(),
+        };
+        let mut forwarder = RecordingForwarder {
+            events: events.clone(),
+            fail_with: None,
+            forwarded_reqs: Vec::new(),
+            cleanups: Vec::new(),
+        };
+
+        let mut req = base_request("win-01");
+        req.runtime_version = Some("5.1.1".into());
+        let res = NodeAdapter::new(&cfg, &mut mcp, &mut forwarder).execute(&req);
+        assert!(!res.ok);
+        assert_eq!(res.status, "unsupported_node_contract");
+        assert_eq!(res.local_fallback, Some(false));
+
+        let mut req = base_request("win-01");
+        req.dcc_instance_id = Some("blender-live-1".into());
+        let res = NodeAdapter::new(&cfg, &mut mcp, &mut forwarder).execute(&req);
+        assert!(!res.ok);
+        assert_eq!(res.status, "unsupported_node_contract");
+        assert_eq!(res.local_fallback, Some(false));
+
+        assert!(events.borrow().is_empty());
+    }
+
+    #[test]
+    fn interactive_connect_failure_closes_immediately_without_polling() {
+        let mut cfg = NodeAdapterConfig::new("win-01").unwrap();
+        cfg.poll_timeout = Duration::from_secs(300);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut mcp = ScriptedMcp {
+            responses: VecDeque::from([
+                ("sandbox_doctor", Ok(ready_doctor())),
+                ("sandbox_status", Ok(json!({"state":"no_owned_session"}))),
+                (
+                    "sandbox_start",
+                    Ok(json!({
+                        "state": "start_accepted",
+                        "sandbox_id": SANDBOX_ID,
+                        "run_id": SANDBOX_RUN_ID,
+                        "interactive_connect": "failed",
+                        "guest_ready": false,
+                    })),
+                ),
+                ("sandbox_close", Ok(json!({"state":"owned_session_closed"}))),
+            ]),
+            events: events.clone(),
+        };
+        let mut forwarder = RecordingForwarder {
+            events: events.clone(),
+            fail_with: None,
+            forwarded_reqs: Vec::new(),
+            cleanups: Vec::new(),
+        };
+        let res = NodeAdapter::new(&cfg, &mut mcp, &mut forwarder).execute(&base_request("win-01"));
+        assert!(!res.ok);
+        assert_eq!(res.status, "interactive_connect_failed");
+        assert_eq!(res.error.as_deref(), Some("interactive_connect_failed"));
+        let out = res.output.unwrap();
+        assert_eq!(out["interactive_connect"], "failed");
+        assert_eq!(out["guest_ready"], false);
+        assert_eq!(out["guest_completed"], false);
+        assert_eq!(out["host_cleanup_completed"], true);
+        assert_eq!(out["artifact_forwarded"], false);
+        assert_eq!(out["command_receipt"]["state"], "launch_failed");
+        assert_eq!(
+            out["state_history"],
+            json!(["allocated", "failed", "closed"])
+        );
+        assert!(
+            !events
+                .borrow()
+                .iter()
+                .any(|e| e == "mcp:sandbox_read_receipt")
+        );
+        assert!(forwarder.forwarded_reqs.is_empty());
+        assert_eq!(forwarder.cleanups.len(), 1);
+        assert!(forwarder.cleanups[0].host_cleanup_completed);
+    }
+
+    #[test]
+    fn dir_artifact_forwarder_rejects_oversized_proof_file() {
+        let mut seed = [0u8; 16];
+        getrandom::fill(&mut seed).unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "sandbox-node-proof-limit-{:x}",
+            u128::from_le_bytes(seed)
+        ));
+        let preset_dir = root.join("preset");
+        let output_dir = preset_dir.join("output");
+        let handoff_dir = root.join("handoff");
+        fs::create_dir_all(&output_dir).unwrap();
+        fs::write(output_dir.join("sandbox-cube.blend"), b"BLENDER-test-data").unwrap();
+        fs::write(
+            output_dir.join("blender-proof.json"),
+            vec![b' '; (PROOF_LIMIT + 1) as usize],
+        )
+        .unwrap();
+
+        let mut forwarder = DirArtifactForwarder::new(&preset_dir, &handoff_dir).unwrap();
+        let err = forwarder
+            .forward(&ForwardRequest {
+                external_run_id: "cm-run-oversized".into(),
+                attempt_id: Some("att-1".into()),
+                attempt: 1,
+                sandbox_id: Some(SANDBOX_ID.into()),
+                sandbox_run_id: Some(SANDBOX_RUN_ID.into()),
+                execution_node: "sandbox:win-01".into(),
+                receipt_payload: json!({"host_cleanup_completed": false}),
+            })
+            .unwrap_err();
+        assert_eq!(err, "receipt_proof_invalid");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn send_http<T, F, MKM, MKF>(
+        cfg: &NodeAdapterConfig,
+        raw_req: &str,
+        make_mcp: MKM,
+        make_forwarder: MKF,
+    ) -> (u16, Value)
+    where
+        T: McpTransport,
+        F: ArtifactForwarder,
+        MKM: FnMut() -> Result<T>,
+        MKF: FnMut() -> Result<F>,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let req_bytes = raw_req.as_bytes().to_vec();
+        let client_thread = thread::spawn(move || {
+            let mut client = TcpStream::connect(addr).unwrap();
+            client.write_all(&req_bytes).unwrap();
+            client.flush().unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            resp
+        });
+        let (mut server, _) = listener.accept().unwrap();
+        handle_http_connection_with(&mut server, cfg, make_mcp, make_forwarder);
+        drop(server);
+        let resp = client_thread.join().unwrap();
+        let (head, body) = resp.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, serde_json::from_str(body).unwrap())
+    }
+
+    fn post_json_request(path: &str, body: &str) -> String {
+        format!(
+            "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn http_routes_map_status_codes_and_redact_host_paths_on_503() {
+        let cfg = NodeAdapterConfig::new("win-01").unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+
+        // GET /api/v1/mesh/capabilities -> 200
+        let (code, body) = send_http(
+            &cfg,
+            &format!(
+                "GET {MESH_CAPABILITIES_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            ),
+            || {
+                Ok(ScriptedMcp {
+                    responses: VecDeque::from([("sandbox_doctor", Ok(ready_doctor()))]),
+                    events: events.clone(),
+                })
+            },
+            || {
+                Ok(RecordingForwarder {
+                    events: events.clone(),
+                    fail_with: None,
+                    forwarded_reqs: Vec::new(),
+                    cleanups: Vec::new(),
+                })
+            },
+        );
+        assert_eq!(code, 200);
+        assert_eq!(body["execution_node"], "sandbox:win-01");
+        assert_eq!(body["local_fallback"], false);
+
+        // GET /unknown -> 404
+        let (code, body) = send_http(
+            &cfg,
+            "GET /unknown HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            || Err::<ScriptedMcp, _>("unused".to_owned()),
+            || Err::<RecordingForwarder, _>("unused".to_owned()),
+        );
+        assert_eq!(code, 404);
+        assert_eq!(body["error"], "not_found");
+
+        // POST invalid JSON -> 400 invalid_request
+        let (code, body) = send_http(
+            &cfg,
+            &post_json_request(MESH_LOCAL_EXECUTE_PATH, "{bad"),
+            || Err::<ScriptedMcp, _>("unused".to_owned()),
+            || Err::<RecordingForwarder, _>("unused".to_owned()),
+        );
+        assert_eq!(code, 400);
+        assert_eq!(body["status"], "invalid_request");
+
+        // POST with runtime_version -> 400 unsupported_node_contract
+        let mut unsupported_req = base_request("win-01");
+        unsupported_req.runtime_version = Some("5.1.1".into());
+        let (code, body) = send_http(
+            &cfg,
+            &post_json_request(
+                MESH_LOCAL_EXECUTE_PATH,
+                &serde_json::to_string(&unsupported_req).unwrap(),
+            ),
+            || {
+                Ok(ScriptedMcp {
+                    responses: VecDeque::new(),
+                    events: events.clone(),
+                })
+            },
+            || {
+                Ok(RecordingForwarder {
+                    events: events.clone(),
+                    fail_with: None,
+                    forwarded_reqs: Vec::new(),
+                    cleanups: Vec::new(),
+                })
+            },
+        );
+        assert_eq!(code, 400);
+        assert_eq!(body["status"], "unsupported_node_contract");
+
+        // POST with preexisting running sandbox -> 409 another_sandbox_is_running
+        let valid_body = serde_json::to_string(&base_request("win-01")).unwrap();
+        let (code, body) = send_http(
+            &cfg,
+            &post_json_request(MESH_LOCAL_EXECUTE_PATH, &valid_body),
+            || {
+                Ok(ScriptedMcp {
+                    responses: VecDeque::from([
+                        ("sandbox_doctor", Ok(ready_doctor())),
+                        (
+                            "sandbox_status",
+                            Ok(json!({"state":"owned_session_running"})),
+                        ),
+                    ]),
+                    events: events.clone(),
+                })
+            },
+            || {
+                Ok(RecordingForwarder {
+                    events: events.clone(),
+                    fail_with: None,
+                    forwarded_reqs: Vec::new(),
+                    cleanups: Vec::new(),
+                })
+            },
+        );
+        assert_eq!(code, 409);
+        assert_eq!(body["status"], "another_sandbox_is_running");
+
+        // POST when MCP spawn fails -> 503 redacted error code (no host path leak)
+        let (code, body) = send_http(
+            &cfg,
+            &post_json_request(MESH_LOCAL_EXECUTE_PATH, &valid_body),
+            || Err::<ScriptedMcp, _>(r"Cannot spawn binary: C:\private\host\path".to_owned()),
+            || Err::<RecordingForwarder, _>("unused".to_owned()),
+        );
+        assert_eq!(code, 503);
+        assert_eq!(body["status"], "execution_node_unavailable");
+        assert_eq!(body["error"], "mcp_unavailable");
+        assert!(!body.to_string().contains("private"));
+        assert!(!body.to_string().contains("C:\\"));
+
+        // POST when forwarder init fails -> 503 redacted error code (no host path leak)
+        let (code, body) = send_http(
+            &cfg,
+            &post_json_request(MESH_LOCAL_EXECUTE_PATH, &valid_body),
+            || {
+                Ok(ScriptedMcp {
+                    responses: VecDeque::new(),
+                    events: events.clone(),
+                })
+            },
+            || {
+                Err::<RecordingForwarder, _>(
+                    r"Cannot prepare artifact handoff dir: C:\private\handoff\dir".to_owned(),
+                )
+            },
+        );
+        assert_eq!(code, 503);
+        assert_eq!(body["status"], "artifact_forward_failed");
+        assert_eq!(body["error"], "artifact_handoff_unavailable");
+        assert!(!body.to_string().contains("private"));
+        assert!(!body.to_string().contains("handoff\\dir"));
+
+        // POST happy path -> 200 completed
+        let (code, body) = send_http(
+            &cfg,
+            &post_json_request(MESH_LOCAL_EXECUTE_PATH, &valid_body),
+            || {
+                Ok(ScriptedMcp {
+                    responses: VecDeque::from([
+                        ("sandbox_doctor", Ok(ready_doctor())),
+                        ("sandbox_status", Ok(json!({"state":"no_owned_session"}))),
+                        (
+                            "sandbox_start",
+                            Ok(json!({
+                                "state": "start_accepted",
+                                "sandbox_id": SANDBOX_ID,
+                                "run_id": SANDBOX_RUN_ID,
+                                "interactive_connect": "not_requested",
+                            })),
+                        ),
+                        (
+                            "sandbox_read_receipt",
+                            Ok(json!({
+                                "state": "receipt_available",
+                                "guest_state": "completed",
+                                "guest_handshake": true,
+                                "passed": true,
+                                "scene_saved": true,
+                                "scene_reopened": true,
+                                "geometry_verified": true,
+                                "sandbox_id": SANDBOX_ID,
+                                "run_id": SANDBOX_RUN_ID,
+                            })),
+                        ),
+                        ("sandbox_close", Ok(json!({"state":"owned_session_closed"}))),
+                    ]),
+                    events: events.clone(),
+                })
+            },
+            || {
+                Ok(RecordingForwarder {
+                    events: events.clone(),
+                    fail_with: None,
+                    forwarded_reqs: Vec::new(),
+                    cleanups: Vec::new(),
+                })
+            },
+        );
+        assert_eq!(code, 200);
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["status"], "completed");
     }
 }
