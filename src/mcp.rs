@@ -2,7 +2,7 @@ use super::{
     Prepared, Preset, QUERY_FEATURE, edition_supported, is_indirect, powershell, system32,
     wsb_alias, wsb_command,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -12,18 +12,69 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SERVER: &str = "dcc-mcp-windows-sandbox";
-const PROTOCOL: &str = "2024-11-05";
+pub(crate) const SERVER: &str = "dcc-mcp-windows-sandbox";
+pub(crate) const PROTOCOL: &str = "2024-11-05";
 const RECEIPT: &str = "receipt.json";
-const FRAME_LIMIT: usize = 64 * 1024;
+pub(crate) const FRAME_LIMIT: usize = 64 * 1024;
 const RECEIPT_LIMIT: u64 = 16 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConnectState {
+    #[default]
+    NotRequested,
+    Requested,
+    Failed,
+}
+
+impl ConnectState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::NotRequested => "not_requested",
+            Self::Requested => "requested",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum LifecycleState {
+    Allocated,
+    Connected,
+    GuestReady,
+    Executing,
+    ResultVerified,
+    Closed,
+    Failed,
+}
+
+impl LifecycleState {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Allocated => "allocated",
+            Self::Connected => "connected",
+            Self::GuestReady => "guest_ready",
+            Self::Executing => "executing",
+            Self::ResultVerified => "result_verified",
+            Self::Closed => "closed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 #[derive(Default)]
-struct Service {
+pub(crate) struct Service {
     preset: Option<Prepared>,
     run_id: Option<String>,
     owned: Option<String>,
     connect_guest: bool,
+    connect_state: ConnectState,
+    guest_handshake: bool,
+    guest_completed: bool,
+    closed: bool,
+    host_cleanup_completed: bool,
+    last_error: Option<&'static str>,
     initialized: bool,
     ready: bool,
 }
@@ -90,7 +141,7 @@ fn serve(mut input: impl BufRead, mut output: impl Write, mut service: Service) 
     }
 }
 
-fn handle(service: &mut Service, bytes: &[u8]) -> Option<Value> {
+pub(crate) fn handle(service: &mut Service, bytes: &[u8]) -> Option<Value> {
     let req: Value = match serde_json::from_slice(bytes) {
         Ok(value) => value,
         Err(_) => return Some(rpc_error(Value::Null, -32700, "Invalid JSON")),
@@ -189,12 +240,16 @@ pub fn smoke(run: Prepared) -> super::Result<()> {
     // Keep recovery information local to the operator, outside JSON evidence.
     eprintln!("Owned sandbox ID {}", service.owned.as_deref().unwrap());
     let result = service.batch();
+    let guest_completed = service.guest_completed;
     let cleanup = service.close();
+    let host_cleanup_completed = service.host_cleanup_completed;
     println!(
         "{}",
         json!({
             "receipt":result.as_ref().ok(),
             "error":result.as_ref().err(),
+            "guest_completed":guest_completed,
+            "host_cleanup_completed":host_cleanup_completed,
             "cleanup":cleanup.as_ref().ok(),
             "cleanup_error":cleanup.as_ref().err(),
         })
@@ -212,7 +267,7 @@ pub fn smoke(run: Prepared) -> super::Result<()> {
 }
 
 impl Service {
-    fn batch(&self) -> ToolResult {
+    fn batch(&mut self) -> ToolResult {
         let id = self.owned.as_deref().ok_or("no_owned_session")?;
         let response = wsb_with_timeout(
             &[
@@ -278,24 +333,107 @@ impl Service {
         )
     }
 
-    fn status(&self) -> ToolResult {
+    fn status(&mut self) -> ToolResult {
+        if self.closed {
+            return Ok(json!({
+                "state": "owned_session_closed",
+                "lifecycle_state": LifecycleState::Closed,
+                "preset_enabled": self.preset.is_some(),
+                "preset": self.preset.as_ref().map(|p| p.preset),
+                "sandbox_id": self.owned.as_deref().filter(|id| valid_id(id)),
+                "run_id": self.run_id.as_deref(),
+                "interactive_connect": self.connect_state.as_str(),
+                "guest_handshake": self.guest_handshake,
+                "guest_ready": false,
+                "guest_completed": self.guest_completed,
+                "host_cleanup_completed": self.host_cleanup_completed,
+                "guest_state": if self.guest_completed { Value::from("completed") } else { Value::Null },
+                "error": self.last_error,
+            }));
+        }
         let state = match self.owned.as_deref() {
             None if self.run_id.is_some() => "start_outcome_unknown",
             None => "no_owned_session",
             Some(id) if active_id(id)? => "owned_session_running",
             Some(_) => "owned_session_not_running",
         };
-        let guest_state = if state == "owned_session_running" {
-            self.read_receipt()?
-                .get("guest_state")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        } else {
-            None
-        };
-        Ok(json!({"state":state,"preset_enabled":self.preset.is_some(),
-            "preset":self.preset.as_ref().map(|p| p.preset),
-            "guest_ready":matches!(guest_state.as_deref(),Some("running"|"completed")), "guest_state":guest_state}))
+        let mut guest_state: Option<String> = None;
+        let mut receipt_error: Option<&'static str> = None;
+        if state == "owned_session_running" {
+            match self.read_receipt() {
+                Ok(receipt) => {
+                    guest_state = receipt
+                        .get("guest_state")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                }
+                Err(code) => {
+                    receipt_error = Some(code);
+                }
+            }
+        }
+        let (lifecycle_state, guest_ready) = self.derive_lifecycle(
+            state,
+            guest_state.as_deref(),
+            receipt_error.or(self.last_error),
+        );
+        let mut out = json!({
+            "state": state,
+            "lifecycle_state": lifecycle_state,
+            "preset_enabled": self.preset.is_some(),
+            "preset": self.preset.as_ref().map(|p| p.preset),
+            "sandbox_id": self.owned.as_deref().filter(|id| valid_id(id)),
+            "run_id": self.run_id.as_deref(),
+            "interactive_connect": self.connect_state.as_str(),
+            "guest_handshake": self.guest_handshake,
+            "guest_ready": guest_ready,
+            "guest_completed": self.guest_completed,
+            "host_cleanup_completed": self.host_cleanup_completed,
+            "guest_state": guest_state,
+        });
+        if let Some(code) = receipt_error.or(self.last_error) {
+            out["error"] = json!(code);
+        }
+        Ok(out)
+    }
+
+    fn derive_lifecycle(
+        &self,
+        state: &str,
+        guest_state: Option<&str>,
+        error: Option<&str>,
+    ) -> (Option<LifecycleState>, bool) {
+        if self.closed {
+            return (Some(LifecycleState::Closed), false);
+        }
+        if error.is_some() || state == "start_outcome_unknown" {
+            return (Some(LifecycleState::Failed), false);
+        }
+        if state == "no_owned_session" {
+            return (None, false);
+        }
+        if state == "owned_session_not_running" {
+            if self.guest_completed {
+                return (Some(LifecycleState::ResultVerified), false);
+            }
+            return (Some(LifecycleState::Failed), false);
+        }
+        match guest_state {
+            Some("completed") if self.guest_completed => {
+                (Some(LifecycleState::ResultVerified), false)
+            }
+            Some("failed") => (Some(LifecycleState::Failed), false),
+            Some("running") => (Some(LifecycleState::Executing), self.guest_handshake),
+            Some("ready") if self.guest_handshake => (Some(LifecycleState::GuestReady), true),
+            _ => {
+                let lc = if self.connect_state == ConnectState::Requested {
+                    LifecycleState::Connected
+                } else {
+                    LifecycleState::Allocated
+                };
+                (Some(lc), false)
+            }
+        }
     }
 
     fn start(&mut self, batch: bool) -> ToolResult {
@@ -332,18 +470,38 @@ impl Service {
         );
         let interactive = self.connect_guest;
         let id = self.accept_start(receipt, Instant::now() >= deadline, invoke_wsb)?;
+        let id = id.to_owned();
         // Start allocates a guest but does not establish the interactive login
         // required by LogonCommand. The operator must opt in to its visible RDP client.
-        let interactive_connect = if !interactive {
-            "not_requested"
-        } else if connect_guest(id) {
-            "requested"
+        self.connect_state = if !interactive {
+            ConnectState::NotRequested
+        } else if connect_guest(&id) {
+            ConnectState::Requested
         } else {
-            "failed"
+            ConnectState::Failed
+        };
+        self.guest_handshake = false;
+        self.guest_completed = false;
+        self.closed = false;
+        self.host_cleanup_completed = false;
+        self.last_error = None;
+        let lifecycle_state = if self.connect_state == ConnectState::Requested {
+            LifecycleState::Connected
+        } else {
+            LifecycleState::Allocated
         };
         // Preserve the exact owned ID on connect failure so the owner can close it.
-        Ok(json!({"state":"start_accepted","guest_ready":false,
-            "interactive_connect":interactive_connect}))
+        Ok(json!({
+            "state": "start_accepted",
+            "lifecycle_state": lifecycle_state,
+            "sandbox_id": id,
+            "run_id": self.run_id.as_deref(),
+            "guest_ready": false,
+            "guest_handshake": false,
+            "guest_completed": false,
+            "host_cleanup_completed": false,
+            "interactive_connect": self.connect_state.as_str(),
+        }))
     }
 
     fn accept_start(
@@ -374,10 +532,34 @@ impl Service {
 
     fn close(&mut self) -> ToolResult {
         let id = self.owned.as_deref().ok_or("no_owned_session")?;
-        close_owned(id, invoke_wsb)
+        if self.closed {
+            return Ok(json!({
+                "state": "owned_session_not_running",
+                "lifecycle_state": LifecycleState::Closed,
+                "sandbox_id": valid_id(id).then_some(id),
+                "run_id": self.run_id.as_deref(),
+                "guest_completed": self.guest_completed,
+                "host_cleanup_completed": self.host_cleanup_completed,
+            }));
+        }
+        let mut outcome = close_owned(id, invoke_wsb)?;
+        self.closed = true;
+        self.host_cleanup_completed = true;
+        if let Some(obj) = outcome.as_object_mut() {
+            obj.insert("lifecycle_state".into(), json!(LifecycleState::Closed));
+            obj.insert("guest_completed".into(), json!(self.guest_completed));
+            obj.insert("host_cleanup_completed".into(), json!(true));
+            if valid_id(id) {
+                obj.insert("sandbox_id".into(), json!(id));
+            }
+            if let Some(run_id) = self.run_id.as_deref() {
+                obj.insert("run_id".into(), json!(run_id));
+            }
+        }
+        Ok(outcome)
     }
 
-    fn read_receipt(&self) -> ToolResult {
+    fn read_receipt(&mut self) -> ToolResult {
         self.owned.as_ref().ok_or("no_owned_session")?;
         let run = self.preset.as_ref().ok_or("preset_not_configured")?;
         let root = &run.root;
@@ -388,11 +570,27 @@ impl Service {
         let meta = match fs::symlink_metadata(&file) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                return Ok(json!({"state":"receipt_pending"}));
+                let lc = if self.connect_state == ConnectState::Requested {
+                    LifecycleState::Connected
+                } else {
+                    LifecycleState::Allocated
+                };
+                return Ok(json!({
+                    "state": "receipt_pending",
+                    "lifecycle_state": lc,
+                    "guest_handshake": self.guest_handshake,
+                    "guest_ready": false,
+                    "guest_completed": self.guest_completed,
+                    "host_cleanup_completed": self.host_cleanup_completed,
+                }));
             }
-            Err(_) => return Err("receipt_unavailable"),
+            Err(_) => {
+                self.last_error = Some("receipt_unavailable");
+                return Err("receipt_unavailable");
+            }
         };
         if !meta.is_file() || is_indirect(&meta) || meta.len() > RECEIPT_LIMIT {
+            self.last_error = Some("receipt_rejected");
             return Err("receipt_rejected");
         }
         let mut bytes = Vec::new();
@@ -402,11 +600,16 @@ impl Service {
             .read_to_end(&mut bytes)
             .map_err(|_| "receipt_unavailable")?;
         if bytes.len() as u64 > RECEIPT_LIMIT {
+            self.last_error = Some("receipt_rejected");
             return Err("receipt_rejected");
         }
         let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-        let value: Value = serde_json::from_slice(bytes).map_err(|_| "receipt_invalid_json")?;
+        let value: Value = serde_json::from_slice(bytes).map_err(|_| {
+            self.last_error = Some("receipt_invalid_json");
+            "receipt_invalid_json"
+        })?;
         if !value.is_object() {
+            self.last_error = Some("receipt_invalid_json");
             return Err("receipt_invalid_json");
         }
         let id = self.run_id.as_deref().ok_or("run_binding_missing")?;
@@ -414,27 +617,73 @@ impl Service {
             || value["preset"] != json!(run.preset)
             || value["run_id"] != id
         {
+            self.last_error = Some("receipt_run_mismatch");
             return Err("receipt_run_mismatch");
         }
-        let verdict = value["state"].as_str().ok_or("receipt_state_invalid")?;
+        let verdict = value["state"].as_str().ok_or_else(|| {
+            self.last_error = Some("receipt_state_invalid");
+            "receipt_state_invalid"
+        })?;
+        let handshake = value.get("guest_handshake").and_then(Value::as_bool) == Some(true);
         match verdict {
             "completed" => {
-                let meta = fs::symlink_metadata(output.join(run.preset.artifact()))
-                    .map_err(|_| "artifact_missing")?;
+                let meta =
+                    fs::symlink_metadata(output.join(run.preset.artifact())).map_err(|_| {
+                        self.last_error = Some("artifact_missing");
+                        "artifact_missing"
+                    })?;
                 if !meta.is_file()
                     || is_indirect(&meta)
                     || meta.len() == 0
                     || !run.preset.verified(&value)
                 {
+                    self.last_error = Some("receipt_proof_invalid");
                     return Err("receipt_proof_invalid");
                 }
             }
+            "ready" if handshake && value["passed"] != true => (),
             "running" | "failed" if value["passed"] != true => (),
-            _ => return Err("receipt_state_invalid"),
+            _ => {
+                self.last_error = Some("receipt_state_invalid");
+                return Err("receipt_state_invalid");
+            }
         }
+        if handshake {
+            self.guest_handshake = true;
+        }
+        let (lifecycle_state, guest_ready) = match verdict {
+            "completed" => {
+                self.guest_completed = true;
+                self.last_error = None;
+                (LifecycleState::ResultVerified, false)
+            }
+            "failed" => {
+                self.guest_completed = false;
+                self.last_error = Some("guest_failed");
+                (LifecycleState::Failed, false)
+            }
+            "ready" => {
+                self.last_error = None;
+                (LifecycleState::GuestReady, true)
+            }
+            "running" => {
+                self.last_error = None;
+                (LifecycleState::Executing, self.guest_handshake)
+            }
+            _ => unreachable!("validated above"),
+        };
         let mut summary = project_receipt(&value);
         summary["preset"] = json!(run.preset);
         summary["passed"] = json!(verdict == "completed");
+        summary["lifecycle_state"] = json!(lifecycle_state);
+        summary["guest_handshake"] = json!(self.guest_handshake);
+        summary["guest_ready"] = json!(guest_ready);
+        summary["guest_completed"] = json!(self.guest_completed);
+        summary["host_cleanup_completed"] = json!(self.host_cleanup_completed);
+        summary["run_id"] = json!(id);
+        if let Some(sandbox_id) = self.owned.as_deref().filter(|id| valid_id(id)) {
+            summary["sandbox_id"] = json!(sandbox_id);
+        }
         Ok(summary)
     }
 }
@@ -444,13 +693,14 @@ impl Service {
 fn project_receipt(value: &Value) -> Value {
     let mut summary = serde_json::Map::new();
     summary.insert("state".into(), json!("receipt_available"));
-    if let Some(verdict @ ("running" | "completed" | "failed")) =
+    if let Some(verdict @ ("ready" | "running" | "completed" | "failed")) =
         value.get("state").and_then(Value::as_str)
     {
         summary.insert("guest_state".into(), json!(verdict));
     }
     for key in [
         "passed",
+        "guest_handshake",
         "blender_started",
         "scene_saved",
         "scene_reopened",
@@ -559,7 +809,7 @@ fn wait_for_child(child: &mut Child, deadline: Instant) -> std::result::Result<(
     }
 }
 
-fn valid_id(s: &str) -> bool {
+pub(crate) fn valid_id(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| {
             if matches!(i, 8 | 13 | 18 | 23) {
@@ -732,28 +982,50 @@ mod tests {
 
     #[test]
     fn receipt_requires_this_generation_and_cannot_promote_a_failure() {
-        let (fixture, service) = fixture(Preset::SevenZip);
+        let (fixture, mut service) = fixture(Preset::SevenZip);
+        let run_id = service.run_id.clone().unwrap();
         let file = fixture.0.join("output/receipt.json");
         assert_eq!(service.read_receipt().unwrap()["state"], "receipt_pending");
         let mut row =
             json!({"schema_version":1,"run_id":"stale","preset":"7zip-smoke","state":"running"});
-        let read = |row: &Value| {
+        let mut read = |row: &Value| {
             fs::write(&file, format!("\u{feff}{row}")).unwrap();
             service.read_receipt()
         };
         assert_eq!(read(&row), Err("receipt_run_mismatch"));
-        row["run_id"] = json!(service.run_id);
-        assert_eq!(read(&row).unwrap()["guest_state"], "running");
+        row["run_id"] = json!(run_id);
+        let running_without_handshake = read(&row).unwrap();
+        assert_eq!(running_without_handshake["guest_state"], "running");
+        assert_eq!(running_without_handshake["lifecycle_state"], "executing");
+        assert_eq!(running_without_handshake["guest_ready"], false);
+        row["state"] = json!("ready");
+        assert_eq!(read(&row), Err("receipt_state_invalid"));
+        row["guest_handshake"] = json!(true);
+        let ready = read(&row).unwrap();
+        assert_eq!(ready["guest_state"], "ready");
+        assert_eq!(ready["lifecycle_state"], "guest_ready");
+        assert_eq!(ready["guest_ready"], true);
+        row["state"] = json!("running");
+        let executing = read(&row).unwrap();
+        assert_eq!(executing["lifecycle_state"], "executing");
+        assert_eq!(executing["guest_ready"], true);
         row["preset"] = json!("blender-smoke");
         assert_eq!(read(&row), Err("receipt_run_mismatch"));
         row["preset"] = json!("7zip-smoke");
         row["state"] = json!("failed");
         row["error"] = json!("secret");
         row["gui_verified"] = json!(true);
-        assert_eq!(
-            read(&row).unwrap(),
-            json!({"state":"receipt_available","preset":"7zip-smoke","guest_state":"failed","passed":false})
-        );
+        let failed = read(&row).unwrap();
+        assert_eq!(failed["state"], "receipt_available");
+        assert_eq!(failed["preset"], "7zip-smoke");
+        assert_eq!(failed["guest_state"], "failed");
+        assert_eq!(failed["passed"], false);
+        assert_eq!(failed["lifecycle_state"], "failed");
+        assert_eq!(failed["guest_ready"], false);
+        assert_eq!(failed["guest_completed"], false);
+        assert_eq!(failed["host_cleanup_completed"], false);
+        assert!(failed.get("error").is_none());
+        assert!(failed.get("gui_verified").is_none());
         row["passed"] = json!(true);
         assert_eq!(read(&row), Err("receipt_state_invalid"));
         row["state"] = json!("completed");
@@ -765,9 +1037,52 @@ mod tests {
         assert_eq!(read(&row), Err("receipt_proof_invalid"));
         row["roundtrip_verified"] = json!(true);
         row["artifact"] = json!("roundtrip.7z");
-        assert_eq!(read(&row).unwrap()["passed"], true);
+        let verified = read(&row).unwrap();
+        assert_eq!(verified["passed"], true);
+        assert_eq!(verified["lifecycle_state"], "result_verified");
+        assert_eq!(verified["guest_ready"], false);
+        assert_eq!(verified["guest_completed"], true);
+        assert_eq!(verified["host_cleanup_completed"], false);
         fs::write(file, vec![0; RECEIPT_LIMIT as usize + 1]).unwrap();
         assert_eq!(service.read_receipt(), Err("receipt_rejected"));
+    }
+
+    #[test]
+    fn lifecycle_persists_interactive_connect_and_close_separately() {
+        let mut service = Service {
+            connect_state: ConnectState::Requested,
+            owned: Some("00000000-0000-0000-0000-000000000001".into()),
+            run_id: Some("0123456789abcdef0123456789abcdef".into()),
+            ..Service::default()
+        };
+        assert_eq!(
+            service.derive_lifecycle("owned_session_running", None, None),
+            (Some(LifecycleState::Connected), false)
+        );
+        service.connect_state = ConnectState::NotRequested;
+        assert_eq!(
+            service.derive_lifecycle("owned_session_running", None, None),
+            (Some(LifecycleState::Allocated), false)
+        );
+        service.guest_handshake = true;
+        assert_eq!(
+            service.derive_lifecycle("owned_session_running", Some("ready"), None),
+            (Some(LifecycleState::GuestReady), true)
+        );
+        service.guest_completed = true;
+        assert_eq!(
+            service.derive_lifecycle("owned_session_running", Some("completed"), None),
+            (Some(LifecycleState::ResultVerified), false)
+        );
+        service.closed = true;
+        service.host_cleanup_completed = true;
+        let closed = service.status().unwrap();
+        assert_eq!(closed["lifecycle_state"], "closed");
+        assert_eq!(closed["guest_ready"], false);
+        assert_eq!(closed["guest_completed"], true);
+        assert_eq!(closed["host_cleanup_completed"], true);
+        assert_eq!(closed["interactive_connect"], "not_requested");
+        assert_eq!(closed["sandbox_id"], "00000000-0000-0000-0000-000000000001");
     }
 
     #[test]

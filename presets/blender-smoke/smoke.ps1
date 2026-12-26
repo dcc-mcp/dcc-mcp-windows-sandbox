@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $inputRoot = 'C:\ProbeInput'
 $outputRoot = 'C:\ProbeOutput'
-$result = [ordered]@{ schema_version = 1; preset = 'blender-smoke'; state = 'running'; guest_build = [Environment]::OSVersion.Version.Build }
+$result = [ordered]@{ schema_version = 1; preset = 'blender-smoke'; state = 'initializing'; guest_handshake = $false; guest_build = [Environment]::OSVersion.Version.Build }
 function Write-Receipt {
     $tmp = Join-Path $outputRoot 'receipt.next'
     $result | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $tmp -Encoding UTF8
@@ -16,6 +16,10 @@ try {
     if (($env:USERNAME -ine 'WDAGUtilityAccount' -and !$batch) -or -not (Test-Path -LiteralPath $inputRoot -PathType Container) -or -not (Test-Path -LiteralPath $outputRoot -PathType Container)) {
         throw 'Guest identity or mapped test folders are unavailable.'
     }
+    $result['guest_handshake'] = $true
+    $result['state'] = 'ready'
+    Write-Receipt
+    $result['state'] = 'running'
     Write-Receipt
     $zip = Join-Path $inputRoot 'blender-5.1.1-windows-x64.zip'
     $want = (Get-Content -Raw -LiteralPath (Join-Path $inputRoot 'blender.sha256')).Trim()
