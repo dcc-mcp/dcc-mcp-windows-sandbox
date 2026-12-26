@@ -11,6 +11,15 @@ The ownership boundary is host launcher → owned Windows Sandbox generation →
 5. Once a signed installable release exists, add routing to the DCC MCP Skill package. The Skill should use capability discovery, explain missing Windows prerequisites, and route structured Blender work through a verified guest-local DCC MCP instance. Publish no catalog installer claim before artifacts and digest verification exist.
 6. Measure host focus and pointer independently for any future UI-driven task. The first headless Blender fixture is not proof of those UI properties.
 
+## CueMesh execution-node adapter
+
+The `node-execute` and loopback-only `node-serve` commands bridge CueMesh `MeshExecute` (`POST /api/v1/mesh/local-execute`) to the existing stdio MCP tools without adding a second scheduler, desktop UI, arbitrary guest commands, or local/SSH fallback:
+
+- Capability discovery advertises `execution_node:sandbox:<instance>` only when `sandbox_doctor` reports Windows prerequisites and the armed offline `blender-smoke` preset as ready. It never advertises `execution_node:local` or `desktop:interactive` (`desktop_capability` stays `headless` or `unavailable`, and `local_fallback` is always `false`).
+- Explicit lifecycle states are `allocated`, `connected`, `guest_ready`, `executing`, `result_verified`, `closed`, and `failed`. `interactive_connect` is persisted across `sandbox_status` calls, and `guest_ready` is reported only after a run-bound guest handshake (`guest_handshake: true`).
+- Structured receipts bind the external CueMesh `run_id` / `attempt_id` to the managed `sandbox_id` and `sandbox_run_id`, emit a `cuemesh.command_receipt.v1` `CommandReceipt` with `execution_node.kind = "sandbox"`, and preserve `another_sandbox_is_running`, `receipt_pending`, `artifact_missing`, `receipt_proof_invalid`, and `receipt_run_mismatch`.
+- The verified `sandbox-cube.blend` artifact, `blender-proof.json`, and pre-close receipt are atomically forwarded to the operator handoff directory strictly before calling `sandbox_close`. `guest_completed` and `host_cleanup_completed` are tracked separately.
+
 See [local tests](local-tests.md) for 7-Zip, Blender, Podman and the boundaries of the desktop agent benchmarks.
 
 ## Packaging gate

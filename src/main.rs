@@ -1,4 +1,5 @@
 mod mcp;
+mod node;
 mod preset;
 use preset::{Prepared, Preset};
 use std::env;
@@ -13,6 +14,8 @@ const USAGE: &str =
     "dcc-mcp-windows-sandbox smoke <blender-smoke|7zip-smoke> <software-dir> <new-run-dir>
 dcc-mcp-windows-sandbox prepare <blender-smoke|7zip-smoke> <software-dir> <new-run-dir>
 dcc-mcp-windows-sandbox mcp [--blender-preset-dir|--7zip-preset-dir <prepared-test-dir> [--connect-guest]]
+dcc-mcp-windows-sandbox node-execute --instance <id> --blender-preset-dir <prepared-test-dir> --artifact-dir <handoff-dir> [--connect-guest]
+dcc-mcp-windows-sandbox node-serve --instance <id> --blender-preset-dir <prepared-test-dir> --artifact-dir <handoff-dir> [--listen 127.0.0.1:0] [--connect-guest]
 dcc-mcp-windows-sandbox doctor
 dcc-mcp-windows-sandbox init <new-test-dir> [--enable] [--launch] [--guest-script name.cmd]
 dcc-mcp-windows-sandbox start <test-dir> [--guest-script name.cmd]
@@ -76,6 +79,57 @@ fn run(args: Vec<OsString>) -> Result<()> {
                 Some(Prepared::load(Path::new(&args[2]), preset, false)?),
                 args.len() == 4,
             )
+        }
+        Some("node-execute" | "node-serve") if args.len() >= 2 => {
+            let serve = args[0] == "node-serve";
+            let mut instance: Option<String> = None;
+            let mut preset_dir: Option<PathBuf> = None;
+            let mut artifact_dir: Option<PathBuf> = None;
+            let mut listen = "127.0.0.1:0".to_owned();
+            let mut listen_set = false;
+            let mut connect_guest = false;
+            let mut options = args[1..].iter();
+            while let Some(option) = options.next() {
+                match option.to_str() {
+                    Some("--instance") if instance.is_none() => {
+                        let val = options
+                            .next()
+                            .and_then(|v| v.to_str())
+                            .ok_or("Expected --instance <id>.")?;
+                        instance = Some(val.to_owned());
+                    }
+                    Some("--blender-preset-dir") if preset_dir.is_none() => {
+                        let val = options
+                            .next()
+                            .ok_or("Expected --blender-preset-dir <prepared-test-dir>.")?;
+                        preset_dir = Some(PathBuf::from(val));
+                    }
+                    Some("--artifact-dir") if artifact_dir.is_none() => {
+                        let val = options
+                            .next()
+                            .ok_or("Expected --artifact-dir <handoff-dir>.")?;
+                        artifact_dir = Some(PathBuf::from(val));
+                    }
+                    Some("--listen") if serve && !listen_set => {
+                        let val = options
+                            .next()
+                            .and_then(|v| v.to_str())
+                            .ok_or("Expected --listen <loopback-ip:port>.")?;
+                        listen = val.to_owned();
+                        listen_set = true;
+                    }
+                    Some("--connect-guest") if !connect_guest => connect_guest = true,
+                    _ => return Err(format!("Unknown or repeated option: {option:?}")),
+                }
+            }
+            let instance = instance.ok_or("Missing --instance <id>.")?;
+            let preset_dir = preset_dir.ok_or("Missing --blender-preset-dir <dir>.")?;
+            let artifact_dir = artifact_dir.ok_or("Missing --artifact-dir <dir>.")?;
+            if serve {
+                node::serve_loopback(instance, &preset_dir, &artifact_dir, &listen, connect_guest)
+            } else {
+                node::run_once(instance, &preset_dir, &artifact_dir, connect_guest)
+            }
         }
         Some("doctor") if args.len() == 1 => doctor(),
         Some("enable") if args.len() == 1 => {
