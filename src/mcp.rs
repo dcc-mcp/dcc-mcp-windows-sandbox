@@ -570,7 +570,9 @@ impl Service {
         let meta = match fs::symlink_metadata(&file) {
             Ok(m) => m,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let lc = if self.connect_state == ConnectState::Requested {
+                let lc = if self.closed {
+                    LifecycleState::Closed
+                } else if self.connect_state == ConnectState::Requested {
                     LifecycleState::Connected
                 } else {
                     LifecycleState::Allocated
@@ -651,7 +653,7 @@ impl Service {
         if handshake {
             self.guest_handshake = true;
         }
-        let (lifecycle_state, guest_ready) = match verdict {
+        let (derived_lifecycle, derived_guest_ready) = match verdict {
             "completed" => {
                 self.guest_completed = true;
                 self.last_error = None;
@@ -671,6 +673,11 @@ impl Service {
                 (LifecycleState::Executing, self.guest_handshake)
             }
             _ => unreachable!("validated above"),
+        };
+        let (lifecycle_state, guest_ready) = if self.closed {
+            (LifecycleState::Closed, false)
+        } else {
+            (derived_lifecycle, derived_guest_ready)
         };
         let mut summary = project_receipt(&value);
         summary["preset"] = json!(run.preset);
@@ -1235,5 +1242,43 @@ mod tests {
         );
         assert!(valid_id("d729ceb4-c7fd-4d86-a949-4be05176cc14"));
         assert!(!valid_id("not-a-guid"));
+    }
+
+    #[test]
+    fn read_receipt_projects_closed_and_not_ready_after_sandbox_close() {
+        let (dir, mut service) = fixture(Preset::Blender);
+        service.guest_handshake = true;
+        service.closed = true;
+        service.host_cleanup_completed = true;
+
+        // Pending receipt after close reports closed / guest_ready: false.
+        let pending = service.read_receipt().unwrap();
+        assert_eq!(pending["state"], "receipt_pending");
+        assert_eq!(pending["lifecycle_state"], "closed");
+        assert_eq!(pending["guest_ready"], false);
+
+        // Historical ready/running receipts remain readable while projecting closed.
+        let receipt_path = dir.0.join("output").join(RECEIPT);
+        let run_id = service.run_id.clone().unwrap();
+        for guest_state in ["ready", "running"] {
+            fs::write(
+                &receipt_path,
+                serde_json::to_vec(&json!({
+                    "schema_version": 1,
+                    "preset": "blender-smoke",
+                    "run_id": run_id,
+                    "state": guest_state,
+                    "guest_handshake": true,
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let hist = service.read_receipt().unwrap();
+            assert_eq!(hist["state"], "receipt_available");
+            assert_eq!(hist["guest_state"], guest_state);
+            assert_eq!(hist["lifecycle_state"], "closed");
+            assert_eq!(hist["guest_ready"], false);
+            assert_eq!(hist["host_cleanup_completed"], true);
+        }
     }
 }
